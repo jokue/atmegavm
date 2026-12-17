@@ -1,0 +1,32 @@
+{
+  // Classic ATmega32 SPiCboard wiring (8 active-low LEDs, 2x Common-Anode 7-Seg, 2 Buttons, Poti + Photo)
+  "name": "SPiCboard",
+  "description": "8 active-low LEDs, 2x Common-Anode 7-Seg, 2 buttons (PD3/PD2), POTI (PA1) + PHOTO (PA0)",
+  "components": [
+    { "type": "led", "label": "RED0", "pin": "PD7", "active": "low", "color": "red" },
+    { "type": "led", "label": "GRN0", "pin": "PC0", "active": "low", "color": "green" },
+    { "type": "led", "label": "YEL0", "pin": "PC1", "active": "low", "color": "yellow" },
+    { "type": "led", "label": "BLU0", "pin": "PC6", "active": "low", "color": "blue" },
+    { "type": "led", "label": "RED1", "pin": "PC7", "active": "low", "color": "red" },
+    { "type": "led", "label": "GRN1", "pin": "PA7", "active": "low", "color": "green" },
+    { "type": "led", "label": "YEL1", "pin": "PA6", "active": "low", "color": "yellow" },
+    { "type": "led", "label": "BLU1", "pin": "PA5", "active": "low", "color": "blue" },
+
+    {
+      "type": "seg7", "label": "DIS2", "common": "anode",
+      "enable": "PD1", "enable_active": "high", "color": "red",
+      "segments": { "a": "PB4", "b": "PB5", "c": "PB6", "d": "PB0", "e": "PB1", "f": "PB3", "g": "PB2", "dp": "VCC" }
+    },
+    {
+      "type": "seg7", "label": "DIS1", "common": "anode",
+      "enable": "PD0", "enable_active": "high", "color": "red",
+      "segments": { "a": "PB4", "b": "PB5", "c": "PB6", "d": "PB0", "e": "PB1", "f": "PB3", "g": "PB2", "dp": "VCC" }
+    },
+
+    { "type": "button", "label": "BTN 0", "pin": "PD3", "pull": "none", "mode": "momentary", "key": "1" },
+    { "type": "button", "label": "BTN 1", "pin": "PD2", "pull": "none", "mode": "momentary", "key": "2" },
+
+    { "type": "poti", "label": "POTI",  "pin": "PA1", "initial": 50 },
+    { "type": "poti", "label": "PHOTO", "pin": "PA0", "initial": 50 }
+  ]
+}

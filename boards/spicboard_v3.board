@@ -1,0 +1,27 @@
+{
+  // SPiCboard v3 (ATmega328PB @ 16 MHz): 8 active-low LEDs, 74HC595 2x CA 7-Seg, 128x64 OLED, 2 buttons, Poti + Photo
+  "name": "SPiCboard v3",
+  "description": "ATmega328PB @ 16 MHz: 8 active-low LEDs, 74HC595 2x 7-Seg, SSD1306 OLED, 2 btns, Poti+Photo",
+  "mcu": "atmega328pb",
+  "oled": true,
+  "shift_seg7": true,
+  "components": [
+    { "type": "led", "label": "RED0", "pin": "PD6", "active": "low", "color": "#ef4444" },
+    { "type": "led", "label": "YEL0", "pin": "PD5", "active": "low", "color": "#facc15" },
+    { "type": "led", "label": "GRN0", "pin": "PD4", "active": "low", "color": "#22c55e" },
+    { "type": "led", "label": "BLU0", "pin": "PD7", "active": "low", "color": "#3b82f6" },
+    { "type": "led", "label": "RED1", "pin": "PB0", "active": "low", "color": "#ef4444" },
+    { "type": "led", "label": "YEL1", "pin": "PB1", "active": "low", "color": "#facc15" },
+    { "type": "led", "label": "GRN1", "pin": "PC3", "active": "low", "color": "#22c55e" },
+    { "type": "led", "label": "BLU1", "pin": "PC2", "active": "low", "color": "#3b82f6" },
+
+    { "type": "seg7", "label": "DIG1", "common": "anode", "color": "#22c55e" },
+    { "type": "seg7", "label": "DIG2", "common": "anode", "color": "#22c55e" },
+
+    { "type": "button", "label": "BTN 0", "pin": "PD2", "pull": "none", "mode": "momentary", "key": "1" },
+    { "type": "button", "label": "BTN 1", "pin": "PD3", "pull": "none", "mode": "momentary", "key": "2" },
+
+    { "type": "poti", "label": "POTI",  "pin": "PC0", "initial": 50 },
+    { "type": "poti", "label": "PHOTO", "pin": "PC1", "initial": 50 }
+  ]
+}

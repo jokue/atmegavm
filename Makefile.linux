@@ -1,0 +1,87 @@
+# Standalone Linux Makefile (works with g++ & make even without CMake)
+# Usage:
+#   make -f Makefile.linux            # Build atmegavm (GTK3 GUI if installed) + atmegavm_tests
+#   make -f Makefile.linux GUI=0      # Build headless-only atmegavm + atmegavm_tests
+#   make -f Makefile.linux test       # Build and run full unit & JIT differential test suite
+#   make -f Makefile.linux clean
+
+CXX      ?= g++
+BUILD_DIR ?= build-linux
+CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc
+LDFLAGS  ?=
+
+GUI ?= auto
+ifeq ($(GUI),auto)
+  GTK3_AVAILABLE := $(shell pkg-config --exists gtk+-3.0 2>/dev/null && echo 1 || echo 0)
+else ifeq ($(GUI),1)
+  GTK3_AVAILABLE := 1
+else
+  GTK3_AVAILABLE := 0
+endif
+
+CORE_SRCS := \
+	src/signal_bus.cpp \
+	src/board_config.cpp \
+	src/firmware_loader.cpp \
+	src/comp.cpp \
+	src/vbus.cpp \
+	src/vflash.cpp \
+	src/vsram.cpp \
+	src/vusart.cpp \
+	src/portx.cpp \
+	src/vadc.cpp \
+	src/vtimer.cpp \
+	src/vextint.cpp \
+	src/vspi.cpp \
+	src/vtwi.cpp \
+	src/ssd1306.cpp \
+	src/vcd_writer.cpp \
+	src/vcpu.cpp \
+	src/vjit.cpp \
+	src/atmega32.cpp \
+	src/gui/spicboard_ui.cpp
+
+APP_SRCS := \
+	src/main.cpp \
+	src/machine.cpp
+
+GUI_CFLAGS :=
+GUI_LIBS   :=
+ifeq ($(GTK3_AVAILABLE),1)
+  APP_SRCS   += src/gui/platform_gtk3.cpp
+  GUI_CFLAGS := -DATMEGAVM_GUI_MODERN=1 $(shell pkg-config --cflags gtk+-3.0)
+  GUI_LIBS   := $(shell pkg-config --libs gtk+-3.0)
+endif
+
+CORE_OBJS := $(patsubst %.cpp,$(BUILD_DIR)/%.o,$(CORE_SRCS))
+APP_OBJS  := $(patsubst %.cpp,$(BUILD_DIR)/%.o,$(APP_SRCS))
+
+.PHONY: all test clean
+
+all: $(BUILD_DIR)/atmegavm $(BUILD_DIR)/atmegavm_tests
+
+$(BUILD_DIR)/%.o: %.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/src/machine.o: src/machine.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(GUI_CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/src/gui/platform_gtk3.o: src/gui/platform_gtk3.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(GUI_CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/atmegavm: $(CORE_OBJS) $(APP_OBJS)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS) $(GUI_LIBS)
+	@echo "Built $@ (GTK3 GUI=$(GTK3_AVAILABLE))"
+
+$(BUILD_DIR)/atmegavm_tests: $(CORE_OBJS) tests/test_atmegavm.cpp
+	@mkdir -p $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) tests/test_atmegavm.cpp $(CORE_OBJS) -o $@ $(LDFLAGS)
+
+test: $(BUILD_DIR)/atmegavm_tests
+	$(abspath $(BUILD_DIR))/atmegavm_tests
+
+clean:
+	rm -rf $(BUILD_DIR)

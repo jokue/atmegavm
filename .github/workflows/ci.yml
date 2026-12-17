@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux x64 (GCC + GTK3 + JIT)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install GTK3 development libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev pkg-config
+
+      - name: Configure & Build (CMake + GTK3)
+        run: |
+          cmake -B build-cmake -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-cmake -j
+          ctest --test-dir build-cmake --output-on-failure
+
+      - name: Build & Test (Makefile.linux + GTK3)
+        run: |
+          make -f Makefile.linux -j4 all
+          make -f Makefile.linux test
+
+      - name: Verify Headless Build (GUI=0)
+        run: |
+          make -f Makefile.linux clean
+          make -f Makefile.linux GUI=0 -j4 all
+
+  windows:
+    name: Windows x64 (MSVC + Win32 + JIT)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure & Build (MSVC + Win32 GUI)
+        run: |
+          cmake -B build -A x64 -DATMEGAVM_GUI_BACKEND=win32
+          cmake --build build --config Release --parallel
+          ctest --test-dir build -C Release --output-on-failure
+
+      - name: Verify Headless Build (none)
+        run: |
+          cmake -B build-headless -A x64 -DATMEGAVM_GUI_BACKEND=none
+          cmake --build build-headless --config Release --parallel
+
+  firmware:
+    name: ATmega32 Firmware SDK (avr-gcc)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install avr-gcc toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-avr avr-libc binutils-avr
+
+      - name: Build libboard & examples
+        run: make -C firmware

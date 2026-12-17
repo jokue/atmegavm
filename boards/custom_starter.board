@@ -1,0 +1,23 @@
+{
+  // Example custom wiring: mixed active-high/low LEDs, static Common-Cathode 7-Seg on PORTC, PU/PD inputs
+  "name": "Custom Starter",
+  "description": "Mixed active-high/low LEDs, static 7-Seg on PORTC (always enabled), Pull-Up/Pull-Down buttons",
+  "components": [
+    { "type": "led", "label": "PWR",  "pin": "PA7", "active": "high", "color": "#22c55e" },
+    { "type": "led", "label": "WARN", "pin": "PA6", "active": "high", "color": "#f59e0b" },
+    { "type": "led", "label": "ERR",  "pin": "PA5", "active": "low",  "color": "#ef4444" },
+    { "type": "led", "label": "DBG",  "pin": "PA4", "active": "high", "color": "#a855f7" },
+
+    {
+      "type": "seg7", "label": "HEX", "common": "cathode",
+      "enable": "VCC", "enable_active": "high", "color": "#22c55e",
+      "segments": { "a": "PC0", "b": "PC1", "c": "PC2", "d": "PC3", "e": "PC4", "f": "PC5", "g": "PC6", "dp": "PC7" }
+    },
+
+    { "type": "button", "label": "UP",   "pin": "PD2", "pull": "up",   "mode": "momentary", "key": "1" },
+    { "type": "button", "label": "DOWN", "pin": "PD3", "pull": "down", "mode": "momentary", "key": "2" },
+    { "type": "switch", "label": "HOLD", "pin": "PD4", "pull": "down", "mode": "toggle",    "key": "3" },
+
+    { "type": "poti", "label": "TRIM", "pin": "PA0", "initial": 50 }
+  ]
+}

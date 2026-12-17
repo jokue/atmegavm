@@ -1,0 +1,45 @@
+{
+  // Expanded Breadboard: 16 active-high LEDs, 4x Common-Cathode 7-Seg, Pull-Up & Pull-Down Buttons/Switches, 3x ADC
+  "name": "Breadboard XL",
+  "description": "16 active-high LEDs (PORTC + PORTB), 4x CC 7-Seg (PB0..PB7 + PA7..PA4), PU/PD buttons & switches",
+  "components": [
+    {
+      "type": "led_bar", "label": "C", "active": "high", "color": "#22c55e",
+      "pins": ["PC0", "PC1", "PC2", "PC3", "PC4", "PC5", "PC6", "PC7"]
+    },
+    {
+      "type": "led_bar", "label": "B", "active": "high", "color": "#06b6d4",
+      "pins": ["PB0", "PB1", "PB2", "PB3", "PB4", "PB5", "PB6", "PB7"]
+    },
+
+    {
+      "type": "seg7", "label": "D3", "common": "cathode",
+      "enable": "PA7", "enable_active": "high", "color": "#38bdf8",
+      "segments": ["PB0", "PB1", "PB2", "PB3", "PB4", "PB5", "PB6", "PB7"]
+    },
+    {
+      "type": "seg7", "label": "D2", "common": "cathode",
+      "enable": "PA6", "enable_active": "high", "color": "#38bdf8",
+      "segments": ["PB0", "PB1", "PB2", "PB3", "PB4", "PB5", "PB6", "PB7"]
+    },
+    {
+      "type": "seg7", "label": "D1", "common": "cathode",
+      "enable": "PA5", "enable_active": "high", "color": "#38bdf8",
+      "segments": ["PB0", "PB1", "PB2", "PB3", "PB4", "PB5", "PB6", "PB7"]
+    },
+    {
+      "type": "seg7", "label": "D0", "common": "cathode",
+      "enable": "PA4", "enable_active": "high", "color": "#38bdf8",
+      "segments": ["PB0", "PB1", "PB2", "PB3", "PB4", "PB5", "PB6", "PB7"]
+    },
+
+    { "type": "button", "label": "PU-BTN", "pin": "PD2", "pull": "up",   "mode": "momentary", "key": "1" },
+    { "type": "button", "label": "PD-BTN", "pin": "PD3", "pull": "down", "mode": "momentary", "key": "2" },
+    { "type": "switch", "label": "PU-SW",  "pin": "PD4", "pull": "up",   "mode": "toggle",    "key": "3" },
+    { "type": "switch", "label": "PD-SW",  "pin": "PD5", "pull": "down", "mode": "toggle",    "key": "4" },
+
+    { "type": "poti", "label": "ADC0", "pin": "PA0", "initial": 30 },
+    { "type": "poti", "label": "ADC1", "pin": "PA1", "initial": 65 },
+    { "type": "poti", "label": "ADC2", "pin": "PA2", "initial": 90 }
+  ]
+}
