@@ -15,7 +15,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -24,12 +24,23 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          # actions/checkout flattens tag refs to the commit SHA; force-fetch the real annotated tag object + main
+          git fetch --no-tags --force origin \
+            "+refs/tags/${TAG}:refs/tags/${TAG}" \
+            "+refs/heads/main:refs/remotes/origin/main"
           # Read trusted signing keys from origin/main (not from the tag tree itself)
           git show origin/main:.github/allowed_signers > "${RUNNER_TEMP}/allowed_signers"
 
-          if [ "$(git cat-file -t "refs/tags/${TAG}")" != "tag" ]; then
+          TAG_TYPE="$(git cat-file -t "refs/tags/${TAG}")"
+          echo "Tag ${TAG} object type: ${TAG_TYPE} (GITHUB_SHA=${GITHUB_SHA})"
+          if [ "${TAG_TYPE}" != "tag" ]; then
             echo "ERROR: Tag '${TAG}' must be an annotated, signed tag (use: git tag -s ${TAG})." >&2
+            exit 1
+          fi
+
+          TAG_COMMIT="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+          if [ "${TAG_COMMIT}" != "${GITHUB_SHA}" ]; then
+            echo "ERROR: Tag '${TAG}' points to ${TAG_COMMIT}, expected ${GITHUB_SHA}." >&2
             exit 1
           fi
 
@@ -54,7 +65,7 @@ jobs:
       attestations: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Configure, Build & Test (MSVC + Win32 GUI)
         shell: pwsh
@@ -81,7 +92,7 @@ jobs:
           subject-path: dist/atmegavm-${{ github.ref_name }}-windows-x64.zip
 
       - name: Upload Windows archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-windows-x64
           path: dist/atmegavm-${{ github.ref_name }}-windows-x64.zip
@@ -97,7 +108,7 @@ jobs:
       attestations: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install GTK3 development libraries
         run: |
@@ -141,7 +152,7 @@ jobs:
           subject-path: dist/atmegavm-${{ github.ref_name }}-linux-x64-headless.tar.gz
 
       - name: Upload Linux archives
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-linux-x64
           path: |
@@ -159,7 +170,7 @@ jobs:
       attestations: write
     steps:
       - name: Download release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-files
           merge-multiple: true

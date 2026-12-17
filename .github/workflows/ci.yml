@@ -14,7 +14,7 @@ jobs:
     name: Linux x64 (GCC + GTK3 + JIT)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install GTK3 development libraries
         run: |
@@ -41,7 +41,7 @@ jobs:
     name: Windows x64 (MSVC + Win32 + JIT)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Configure & Build (MSVC + Win32 GUI)
         run: |
@@ -58,7 +58,7 @@ jobs:
     name: ATmega32 Firmware SDK (avr-gcc)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install avr-gcc toolchain
         run: |
