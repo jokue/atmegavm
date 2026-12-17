@@ -35,8 +35,9 @@ struct UiCallbacks {
     std::function<int()> get_height;
     std::function<bool()> is_turbo_running; // True when running in uncapped MAX mode (spin without sleep)
     std::function<bool()> consume_dirty;    // Returns true if framebuffer changed since last present
-    std::function<std::string()> request_open_file;  // Provided by platform (.bin)
+    std::function<std::string()> request_open_file;  // Provided by platform (.elf / .hex / .bin)
     std::function<std::string()> request_open_board; // Provided by platform (.board / .json)
+    std::function<std::string()> request_save_vcd;   // Provided by platform (.vcd)
 };
 
 // Runs the native platform window event loop until the user closes the window.
@@ -68,10 +69,12 @@ public:
     void set_use_jit(bool enabled);
     void set_turbo(bool enabled);
     void set_adc_noise(uint8_t lsb);
+    void set_mcu_model(McuModel model);
     void set_oled_rotate_180(bool rotated);
     bool oled_rotate_180() const { return oled_rotate_180_; }
     void set_open_file_handler(std::function<std::string()> fn);
     void set_open_board_handler(std::function<std::string()> fn);
+    void set_save_vcd_handler(std::function<std::string()> fn);
 
     void handle_event(const UiEvent &ev);
     void tick_frame(); // Advance emulation slice & redraw framebuffer when due
@@ -205,6 +208,7 @@ private:
     std::string usart_log_;
     std::function<std::string()> open_file_fn_;
     std::function<std::string()> open_board_fn_;
+    std::function<std::string()> save_vcd_fn_;
 
     // Framebuffer (0x00RRGGBB, top-down)
     std::vector<uint32_t> fb_;

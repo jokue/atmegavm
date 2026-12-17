@@ -59,8 +59,13 @@ vcpu::vcpu(vbus *bus) {
 }
 
 void vcpu::set_memory_map(uint16_t sram_start, uint16_t data_space_size, uint16_t default_sp) {
-    sram_start_ = sram_start;
-    data_space_size_ = data_space_size;
+    constexpr uint16_t kMaxDataSpace = static_cast<uint16_t>(MAX_DATA_SPACE_SIZE);
+    constexpr uint16_t kMaxIoEnd = static_cast<uint16_t>(OFFSET_TO_IOREG + IO_CACHE_SIZE);
+    data_space_size_ = (data_space_size > kMaxDataSpace) ? kMaxDataSpace : data_space_size;
+    sram_start_ = (sram_start > kMaxIoEnd) ? kMaxIoEnd : sram_start;
+    if (sram_start_ > data_space_size_) {
+        sram_start_ = data_space_size_;
+    }
     default_sp_ = default_sp;
     for (auto &f : in_cb_cache) f = nullptr;
     for (auto &f : out_cb_cache) f = nullptr;
@@ -76,6 +81,7 @@ void vcpu::reset() {
         store_to_reg(r, 0x00u);
     }
     unknown_opcode_count = 0;
+    oob_log_count_ = 0;
     total_cycles_ = 0;
     last_cycles_ = 0;
     sleeping_ = false;
@@ -344,7 +350,7 @@ void vcpu::step() {
     } else if (!sleep_v) {
         if (!sleep_enable_cb_ || sleep_enable_cb_()) {
             sleeping_ = true;
-            jit_break_ = true;
+            request_jit_break();
         }
     } else if (!wdr_v) {
         nop(inst);
@@ -462,8 +468,13 @@ void vcpu::step() {
         mulsu_fmul(inst);
     } else {
         unknown_opcode_count++;
-        fprintf(stderr, "vcpu: unimplemented opcode 0x%04x at PC=0x%04x (byte 0x%04x)\n",
-                inst, cpu_state.pc, static_cast<unsigned>(cpu_state.pc) << 1u);
+        if (unknown_opcode_count <= kMaxDiagLogs) {
+            fprintf(stderr, "vcpu: unimplemented opcode 0x%04x at PC=0x%04x (byte 0x%04x)\n",
+                    inst, cpu_state.pc, static_cast<unsigned>(cpu_state.pc) << 1u);
+            if (unknown_opcode_count == kMaxDiagLogs) {
+                fprintf(stderr, "vcpu: suppressing further unimplemented opcode warnings.\n");
+            }
+        }
     }
 
     cpu_state.pc = (cpu_state.pc + 1u) & 0x3FFFu;
@@ -556,7 +567,12 @@ void vcpu::store_data16(uint16_t addr, uint16_t val) {
 
 uint8_t vcpu::load_from_data(uint16_t addr) {
     if (addr >= data_space_size_) {
-        fprintf(stderr, "vcpu: data read out of bounds at 0x%04x (PC=0x%04x)\n", addr, cpu_state.pc);
+        if (++oob_log_count_ <= kMaxDiagLogs) {
+            fprintf(stderr, "vcpu: data read out of bounds at 0x%04x (PC=0x%04x)\n", addr, cpu_state.pc);
+            if (oob_log_count_ == kMaxDiagLogs) {
+                fprintf(stderr, "vcpu: suppressing further data OOB warnings.\n");
+            }
+        }
         return 0x00u;
     }
     uint16_t v = 0;
@@ -568,7 +584,12 @@ uint8_t vcpu::load_from_data(uint16_t addr) {
 
 void vcpu::store_to_data(uint16_t addr, uint8_t val) {
     if (addr >= data_space_size_) {
-        fprintf(stderr, "vcpu: data write out of bounds at 0x%04x (PC=0x%04x)\n", addr, cpu_state.pc);
+        if (++oob_log_count_ <= kMaxDiagLogs) {
+            fprintf(stderr, "vcpu: data write out of bounds at 0x%04x (PC=0x%04x)\n", addr, cpu_state.pc);
+            if (oob_log_count_ == kMaxDiagLogs) {
+                fprintf(stderr, "vcpu: suppressing further data OOB warnings.\n");
+            }
+        }
         return;
     }
     if (addr == OFFSET_TO_IOREG + SREG) {
@@ -576,7 +597,7 @@ void vcpu::store_to_data(uint16_t addr, uint8_t val) {
         store_data(static_cast<uint16_t>(OFFSET_TO_SRAM + addr), val);
         if ((val & I) && !(old_s & I)) {
             irq_delay_ = true;
-            jit_break_ = true;
+            request_jit_break();
         }
         return;
     }
@@ -2083,7 +2104,7 @@ void vcpu::bset_bclr(uint16_t inst) {
     SET_BIT(*cpu_state.sreg, s, val);
     if (s == SREG_I_I && val == 1u && old_i == 0u) {
         irq_delay_ = true;
-        jit_break_ = true;
+        request_jit_break();
     }
     DEBUG_PRINT("\t %s \t%u", val ? "bset" : "bclr", s);
 }
@@ -2175,7 +2196,7 @@ void vcpu::reti(uint16_t inst) {
     ret(inst);
     SET_BIT(*cpu_state.sreg, SREG_I_I, 1u);
     irq_delay_ = true;
-    jit_break_ = true;
+    request_jit_break();
     DEBUG_PRINT("\t reti");
 }
 

@@ -46,8 +46,8 @@ void SignalNet::add_listener(const void *owner, Callback cb, bool external_only)
     entry.last_level = initial;
     entry.has_notified = true;
     listeners_.push_back(std::move(entry));
-    if (listeners_.back().cb) {
-        listeners_.back().cb(initial);
+    if (Callback cb_copy = listeners_.back().cb) {
+        cb_copy(initial);
     }
 }
 
@@ -92,8 +92,8 @@ void SignalNet::propagate() {
         if (!listeners_[i].has_notified || listeners_[i].last_level != resolved) {
             listeners_[i].last_level = resolved;
             listeners_[i].has_notified = true;
-            if (listeners_[i].cb) {
-                listeners_[i].cb(resolved);
+            if (Callback cb_copy = listeners_[i].cb) {
+                cb_copy(resolved);
             }
         }
     }

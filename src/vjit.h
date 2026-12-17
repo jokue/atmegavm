@@ -79,6 +79,7 @@ private:
     uint8_t *code_buf_ = nullptr;
     size_t code_pos_ = 0;
     uint8_t *shared_epilogue_ = nullptr;
+    bool code_writable_ = false;
 
     std::vector<CompiledBlock> cache_;
     std::vector<std::vector<PatchSite>> pending_patches_;
@@ -86,6 +87,7 @@ private:
 
     void alloc_code_buffer();
     void free_code_buffer();
+    bool set_code_writable(bool writable);
     void init_shared_stubs();
     CompiledBlock compile_block(uint16_t start_pc);
 };

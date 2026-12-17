@@ -30,6 +30,11 @@ public:
 
     virtual ~comp() = default;
 
+    comp(const comp &) = delete;
+    comp &operator=(const comp &) = delete;
+    comp(comp &&) = delete;
+    comp &operator=(comp &&) = delete;
+
     virtual void out(int port, uint16_t val) = 0;
     virtual void in(int port, uint16_t *val) = 0;
 

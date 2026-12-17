@@ -7,8 +7,9 @@
 
 CXX      ?= g++
 BUILD_DIR ?= build-linux
-CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc
-LDFLAGS  ?=
+CXXFLAGS ?= -std=c++17 -O2 -DNDEBUG -Wall -Wextra -Wno-unused-parameter \
+            -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -fPIE -Isrc
+LDFLAGS  ?= -pie -Wl,-z,relro,-z,now -Wl,-z,noexecstack
 
 GUI ?= auto
 ifeq ($(GUI),auto)

@@ -58,7 +58,10 @@ void vusart::out(int port, uint16_t val) {
         if (tx_callback) {
             tx_callback(v);
         } else {
-            putchar(v);
+            // Strip terminal control/escape bytes in headless stdout mode
+            int out_ch = ((v >= 0x20u && v <= 0x7Eu) || v == '\n' || v == '\r' || v == '\t')
+                             ? static_cast<int>(v) : '?';
+            putchar(out_ch);
             fflush(stdout);
         }
         if ((ucsrb_ & 0x40u) && on_irq_change_) on_irq_change_();

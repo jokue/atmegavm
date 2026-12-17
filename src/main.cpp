@@ -1,7 +1,7 @@
 #include <cstdlib>
 #include "machine.h"
 
-volatile int end = 0;
+std::atomic<bool> end{false};
 
 int main(int argc, char *args[]) {
     machine &m = machine::get_instance();

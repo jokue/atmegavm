@@ -1,5 +1,6 @@
 #include "machine.h"
 
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
@@ -15,7 +16,31 @@
 namespace {
 
 void handle_sigint(int) {
-    end = 1;
+    end.store(true, std::memory_order_relaxed);
+}
+
+bool parse_int_arg(const char *s, int min_v, int max_v, int &out) {
+    if (!s || *s == '\0') return false;
+    errno = 0;
+    char *endp = nullptr;
+    long long v = std::strtoll(s, &endp, 10);
+    if (errno != 0 || !endp || *endp != '\0' || v < min_v || v > max_v) {
+        return false;
+    }
+    out = static_cast<int>(v);
+    return true;
+}
+
+bool parse_u64_arg(const char *s, uint64_t &out) {
+    if (!s || *s == '\0' || *s == '-') return false;
+    errno = 0;
+    char *endp = nullptr;
+    unsigned long long v = std::strtoull(s, &endp, 10);
+    if (errno != 0 || !endp || *endp != '\0') {
+        return false;
+    }
+    out = static_cast<uint64_t>(v);
+    return true;
 }
 
 void print_usage(const char *prog) {
@@ -80,11 +105,22 @@ void machine::start(int *argc, char **args) {
         } else if (std::strcmp(args[i], "--vcd") == 0 && i + 1 < *argc) {
             vcd_path = args[++i];
         } else if (std::strcmp(args[i], "--adc-noise") == 0 && i + 1 < *argc) {
-            adc_noise = std::atoi(args[++i]);
+            if (!parse_int_arg(args[++i], 0, 16, adc_noise)) {
+                fprintf(stderr, "atmegavm: invalid --adc-noise '%s' (expected 0..16)\n", args[i]);
+                return;
+            }
         } else if (std::strcmp(args[i], "--demo") == 0 && i + 1 < *argc) {
-            demo_idx = std::atoi(args[++i]) - 1;
+            int demo_num = 0;
+            if (!parse_int_arg(args[++i], 1, 4, demo_num)) {
+                fprintf(stderr, "atmegavm: invalid --demo '%s' (expected 1..4)\n", args[i]);
+                return;
+            }
+            demo_idx = demo_num - 1;
         } else if (std::strcmp(args[i], "--max-steps") == 0 && i + 1 < *argc) {
-            max_steps = std::strtoull(args[++i], nullptr, 10);
+            if (!parse_u64_arg(args[++i], max_steps)) {
+                fprintf(stderr, "atmegavm: invalid --max-steps '%s' (expected unsigned integer)\n", args[i]);
+                return;
+            }
         } else if (std::strcmp(args[i], "-h") == 0 || std::strcmp(args[i], "--help") == 0) {
             print_usage(args[0]);
             return;
@@ -113,6 +149,9 @@ void machine::start(int *argc, char **args) {
         ui.set_open_board_handler([&cb]() -> std::string {
             return cb.request_open_board ? cb.request_open_board() : std::string{};
         });
+        ui.set_save_vcd_handler([&cb]() -> std::string {
+            return cb.request_save_vcd ? cb.request_save_vcd() : std::string{};
+        });
 
         if (!board_spec.empty()) {
             if (!ui.load_board_spec(board_spec)) {
@@ -138,8 +177,15 @@ void machine::start(int *argc, char **args) {
             ui.set_adc_noise(static_cast<uint8_t>(adc_noise > 16 ? 16 : adc_noise));
         }
         if (!mcu_spec.empty() && ui.mcu()) {
-            if (mcu_spec == "atmega328pb" || mcu_spec == "328pb") ui.mcu()->set_model(McuModel::ATmega328PB);
-            else if (mcu_spec == "atmega32" || mcu_spec == "m32") ui.mcu()->set_model(McuModel::ATmega32);
+            if (mcu_spec == "atmega328pb" || mcu_spec == "328pb") {
+                ui.set_mcu_model(McuModel::ATmega328PB);
+            } else if (mcu_spec == "atmega32" || mcu_spec == "m32") {
+                ui.set_mcu_model(McuModel::ATmega32);
+            } else {
+                fprintf(stderr, "atmegavm: unknown --mcu '%s' (expected atmega32|atmega328pb)\n",
+                        mcu_spec.c_str());
+                return;
+            }
         }
         if (!vcd_path.empty() && ui.mcu()) {
             if (!ui.mcu()->start_vcd(vcd_path)) {
@@ -171,8 +217,18 @@ void machine::start(int *argc, char **args) {
         return;
     }
 
-    McuModel init_model = (mcu_spec == "atmega328pb" || mcu_spec == "328pb")
-                              ? McuModel::ATmega328PB : McuModel::ATmega32;
+    McuModel init_model = McuModel::ATmega32;
+    if (!mcu_spec.empty()) {
+        if (mcu_spec == "atmega328pb" || mcu_spec == "328pb") {
+            init_model = McuModel::ATmega328PB;
+        } else if (mcu_spec == "atmega32" || mcu_spec == "m32") {
+            init_model = McuModel::ATmega32;
+        } else {
+            fprintf(stderr, "atmegavm: unknown --mcu '%s' (expected atmega32|atmega328pb)\n",
+                    mcu_spec.c_str());
+            return;
+        }
+    }
     _msoc = std::make_unique<atmega32>(init_model);
     _msoc->init();
     if (adc_noise > 0) {
@@ -192,7 +248,7 @@ void machine::start(int *argc, char **args) {
     auto run_start = std::chrono::steady_clock::now();
     auto stats_start = run_start;
 
-    while (!end) {
+    while (!end.load(std::memory_order_relaxed)) {
         uint64_t steps_this_iter = 0;
         if (use_jit) {
             uint64_t remaining = (max_steps > 0) ? (max_steps - total_steps) : 65536u;
@@ -206,6 +262,9 @@ void machine::start(int *argc, char **args) {
                         : (max_steps > 0 ? (remaining - vjit::kMaxBlockInsns + 1u) : 65536u));
                 if (chunk < 1) chunk = 1;
                 steps_this_iter = _msoc->step_jit(chunk);
+                if (steps_this_iter == 0u) {
+                    break;
+                }
             }
         } else {
             _msoc->step();

@@ -1,12 +1,15 @@
 #include <cassert>
 #include <chrono>
+#include <clocale>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "atmega32.h"
@@ -2024,6 +2027,237 @@ void test_spi_twi_oled_usart_adc_vcd_and_v3_ui() {
     CHECK(ui.board_config().skin == "coffee");
 }
 
+void test_security_and_hardening() {
+    // 1. Non-copyable / non-movable ownership guards
+    static_assert(!std::is_copy_constructible_v<atmega32>, "atmega32 must not be copy-constructible");
+    static_assert(!std::is_copy_assignable_v<atmega32>, "atmega32 must not be copy-assignable");
+    static_assert(!std::is_move_constructible_v<atmega32>, "atmega32 must not be move-constructible");
+    static_assert(!std::is_copy_constructible_v<vcpu>, "vcpu must not be copy-constructible");
+    static_assert(!std::is_copy_assignable_v<vcpu>, "vcpu must not be copy-assignable");
+    static_assert(!std::is_copy_constructible_v<comp>, "comp must not be copy-constructible");
+
+    // 2. Bounded file loading & regular-file rejection
+    {
+        atmegavm::LoadedFirmware fw;
+        atmegavm::BoardConfig cfg;
+        std::string err;
+        CHECK(!atmegavm::load_firmware_file(".", fw, err));
+        CHECK(!atmegavm::load_board_config_from_file(".", cfg, err));
+
+        const std::string big_board = "atmegavm_test_oversized.tmp.board";
+        {
+            std::ofstream ofs(big_board, std::ios::binary | std::ios::trunc);
+            std::string pad(1024u * 1024u + 16u, ' ');
+            ofs.write(pad.data(), static_cast<std::streamsize>(pad.size()));
+        }
+        CHECK(!atmegavm::load_board_config_from_file(big_board, cfg, err));
+        std::remove(big_board.c_str());
+    }
+
+    // 3. Board config component cap (array & led_bar) + locale-independent decimal parsing
+    {
+        atmegavm::BoardConfig cfg;
+        std::string err;
+        std::string too_many = R"({"name":"Big","components":[)";
+        for (int i = 0; i < 257; ++i) {
+            if (i > 0) too_many += ",";
+            too_many += R"({"type":"led","pin":"PA0"})";
+        }
+        too_many += "]}";
+        CHECK(!atmegavm::load_board_config_from_string(too_many, cfg, err));
+
+        std::string big_bar = R"({"name":"Bar","components":[{"type":"led_bar","pins":[)";
+        for (int i = 0; i < 257; ++i) {
+            if (i > 0) big_bar += ",";
+            big_bar += R"("PA0")";
+        }
+        big_bar += "]}]}";
+        CHECK(!atmegavm::load_board_config_from_string(big_bar, cfg, err));
+
+        // Decimal dot must parse even if LC_NUMERIC uses a comma (tested directly if installed)
+        std::string saved_loc;
+        if (const char *cur = std::setlocale(LC_NUMERIC, nullptr)) saved_loc = cur;
+        std::setlocale(LC_NUMERIC, "de_DE.UTF-8");
+        const std::string dec_json =
+            R"({"name":"Dec","components":[{"type":"poti","pin":"PA0","initial":50.5}]})";
+        CHECK(atmegavm::load_board_config_from_string(dec_json, cfg, err));
+        CHECK_EQ(cfg.analogs.size(), 1u);
+        CHECK_EQ(cfg.analogs[0].initial_pct, 50);
+        const std::string bad_num =
+            R"({"name":"Bad","components":[{"type":"poti","pin":"PA0","initial":1.2.3}]})";
+        CHECK(!atmegavm::load_board_config_from_string(bad_num, cfg, err));
+        if (!saved_loc.empty()) std::setlocale(LC_NUMERIC, saved_loc.c_str());
+    }
+
+    // 4. IHEX 32-bit address wraparound must NOT overwrite flash[0]
+    {
+        const std::string ihex =
+            ":0100000055AA\n"
+            ":02000004FFFFFC\n"
+            ":02FFFF00AABB9B\n"
+            ":00000001FF\n";
+        atmegavm::LoadedFirmware fw;
+        std::string err;
+        CHECK(atmegavm::load_firmware_bytes(
+            reinterpret_cast<const uint8_t *>(ihex.data()), ihex.size(), "wrap.hex", fw, err));
+        CHECK_EQ(fw.flash.size(), 2u);
+        CHECK_EQ(fw.flash[0], 0x55u);
+    }
+
+    // 5. ELF note 32-bit unsigned wraparound must NOT mis-detect MCU
+    {
+        auto wr16 = [](std::vector<uint8_t> &b, size_t o, uint16_t v) {
+            b[o] = static_cast<uint8_t>(v & 0xFFu);
+            b[o + 1] = static_cast<uint8_t>(v >> 8u);
+        };
+        auto wr32 = [](std::vector<uint8_t> &b, size_t o, uint32_t v) {
+            b[o] = static_cast<uint8_t>(v & 0xFFu);
+            b[o + 1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+            b[o + 2] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+            b[o + 3] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+        };
+        std::vector<uint8_t> elf(512u, 0u);
+        elf[0] = 0x7Fu; elf[1] = 'E'; elf[2] = 'L'; elf[3] = 'F';
+        elf[4] = 1u; elf[5] = 1u; elf[6] = 1u; // ELF32 LE
+        wr16(elf, 16u, 2u);   // ET_EXEC
+        wr16(elf, 18u, 83u);  // EM_AVR
+        wr32(elf, 20u, 1u);   // EV_CURRENT
+        wr32(elf, 28u, 52u);  // e_phoff
+        wr16(elf, 42u, 32u);  // e_phentsize
+        wr16(elf, 44u, 1u);   // e_phnum
+        wr32(elf, 32u, 96u);  // e_shoff (3 section headers: null, .shstrtab, .note.gnu.avr.deviceinfo)
+        wr16(elf, 46u, 40u);  // e_shentsize
+        wr16(elf, 48u, 3u);   // e_shnum
+        wr16(elf, 50u, 1u);   // e_shstrndx
+        // PT_LOAD: 2 bytes at offset 320 -> paddr 0
+        wr32(elf, 52u, 1u); wr32(elf, 56u, 320u); wr32(elf, 64u, 0u); wr32(elf, 68u, 2u); wr32(elf, 72u, 2u);
+        // .shstrtab at offset 224
+        const std::string shstr = std::string("\0.shstrtab\0.note.gnu.avr.deviceinfo\0", 35u);
+        std::memcpy(elf.data() + 224u, shstr.data(), shstr.size());
+        wr32(elf, 96u + 40u + 0u, 1u); wr32(elf, 96u + 40u + 4u, 3u);
+        wr32(elf, 96u + 40u + 16u, 224u); wr32(elf, 96u + 40u + 20u, static_cast<uint32_t>(shstr.size()));
+        // SHT_NOTE (7) at offset 272, size 0x30 with wrapping namesz=0xFFFFFFF0 (desc_off=0xFFFFFFFC) & descsz=0x34
+        wr32(elf, 96u + 80u + 0u, 11u); wr32(elf, 96u + 80u + 4u, 7u);
+        wr32(elf, 96u + 80u + 16u, 272u); wr32(elf, 96u + 80u + 20u, 0x30u);
+        wr32(elf, 272u + 0u, 0xFFFFFFF0u);
+        wr32(elf, 272u + 4u, 0x34u);
+        const char *fake_dev = "atmega328pb";
+        std::memcpy(elf.data() + 272u + 0x1Cu, fake_dev, std::strlen(fake_dev) + 1u);
+
+        atmegavm::LoadedFirmware fw;
+        std::string err;
+        CHECK(atmegavm::load_firmware_bytes(elf.data(), elf.size(), "note.elf", fw, err));
+        CHECK(!fw.has_detected_mcu);
+    }
+
+    // 6. VcdWriter byte cap and clean truncation
+    {
+        const std::string vcd_path = "atmegavm_test_cap.tmp.vcd";
+        VcdWriter vcd;
+        constexpr uint64_t kCap = 512u;
+        CHECK(vcd.open(vcd_path, 1000000u, false, kCap));
+        for (uint64_t i = 0; i < 200u; ++i) {
+            vcd.record_port(i * 10u, 0, static_cast<uint8_t>(i & 1u));
+        }
+        CHECK(vcd.truncated());
+        CHECK(!vcd.is_open());
+        CHECK(vcd.bytes_written() <= kCap);
+        std::remove(vcd_path.c_str());
+    }
+
+    // 7. vcpu::set_memory_map clamping
+    {
+        vbus bus;
+        vsram ram(-1, &bus, 0x4000u, 0x48FFu);
+        vcpu cpu(&bus);
+        cpu.set_memory_map(0xFFFFu, 0xFFFFu, 0x08FFu);
+        CHECK(cpu.data_space_size() <= MAX_DATA_SPACE_SIZE);
+        CHECK(cpu.sram_start() <= OFFSET_TO_IOREG + IO_CACHE_SIZE);
+        CHECK(cpu.sram_start() <= cpu.data_space_size());
+    }
+
+    // 8. SignalNet re-entrant listener safety
+    {
+        atmegavm::SignalNet net("REENT");
+        int token_a = 0, token_b = 0, token_c = 0;
+        int calls = 0;
+        net.add_listener(&token_a, [&](atmegavm::PinLevel lvl) {
+            if (lvl.is_high_voltage()) {
+                ++calls;
+                for (int i = 0; i < 32; ++i) {
+                    net.add_listener(&token_b, [](atmegavm::PinLevel) {});
+                }
+                net.disconnect(&token_a);
+            }
+        });
+        net.add_listener(&token_c, [](atmegavm::PinLevel) {});
+        net.drive(&token_c, atmegavm::PinLevel::strong_high());
+        CHECK_EQ(calls, 1);
+    }
+
+    // 9. SpicboardUi::set_mcu_model preserves loaded firmware
+    {
+        SpicboardUi ui;
+        ui.load_builtin_demo(0);
+        CHECK(!ui.mcu()->is_328pb());
+        uint16_t word0_before = ui.mcu()->cpu()->fetch_flash_word(0u);
+        ui.set_mcu_model(McuModel::ATmega328PB);
+        CHECK(ui.mcu()->is_328pb());
+        CHECK_EQ(ui.mcu()->cpu()->fetch_flash_word(0u), word0_before);
+    }
+
+    // 10. JIT W^X round-trip, noexcept helper boundary, and StdYZ self-loop request_jit_break
+    if (vjit::is_supported()) {
+        // 10a. Throwing callback inside JIT slow store & fallback step must not unwind/crash
+        for (int mode = 0; mode < 2; ++mode) {
+            atmega32 mcu(McuModel::ATmega32);
+            mcu.init();
+            std::vector<uint8_t> bin;
+            emit16(bin, op_ldi(16, 'X'));
+            emit16(bin, op_ldi(28, 0x2Cu)); // UDR data address on ATmega32
+            emit16(bin, op_ldi(29, 0x00u));
+            emit16(bin, mode == 0 ? op_std_y(0u, 16) : op_out(0x0Cu, 16));
+            emit16(bin, op_rjmp(-1));
+            mcu.flash_bytes(bin.data(), bin.size());
+            bool callback_fired = false;
+            mcu.set_tx_callback([&](uint8_t) {
+                callback_fired = true;
+                throw std::runtime_error("simulated callback exception");
+            });
+            uint64_t ran = mcu.jit()->run(10000);
+            CHECK(callback_fired);
+            CHECK(ran >= 4u && ran <= 10u);
+            // Invalidate & re-run safely under W^X
+            mcu.set_tx_callback([](uint8_t) {});
+            mcu.jit()->invalidate();
+            CHECK(mcu.jit()->run(5) >= 1u);
+        }
+
+        // 10b. Hot self-loop with StdYZ writing SREG.I=1 breaks immediately after 1 iteration with exact steps
+        {
+            atmega32 mcu(McuModel::ATmega32);
+            mcu.init();
+            std::vector<uint8_t> bin;
+            emit16(bin, op_ldi(16, 0x80u)); // SREG.I = 1
+            emit16(bin, op_ldi(17, 10u));   // 10 iterations
+            emit16(bin, op_ldi(28, 0x5Fu)); // YL = SREG
+            emit16(bin, op_ldi(29, 0x00u)); // YH = 0
+            // Loop at word PC = 4 (3 insns):
+            emit16(bin, op_std_y(0u, 16));  // slow store -> store_to_data(0x5F, 0x80) -> request_jit_break()
+            emit16(bin, op_dec(17));
+            emit16(bin, op_brne(-3));       // back to PC = 4
+            emit16(bin, op_rjmp(-1));
+            mcu.flash_bytes(bin.data(), bin.size());
+            for (int i = 0; i < 4; ++i) mcu.step();
+            uint64_t ran = mcu.jit()->run(1000000);
+            CHECK_EQ(mcu.jit()->stats().self_loops_optimized, 1u);
+            CHECK_EQ(ran, 3u);
+            CHECK_EQ(mcu.cpu()->get_reg(17), 9u);
+            CHECK_EQ(mcu.cpu()->get_pc(), 4u);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2041,6 +2275,7 @@ int main() {
     test_atmega328pb_io_ports_and_mulsu();
     test_timers_irqs_sleep_and_sei_delay();
     test_spi_twi_oled_usart_adc_vcd_and_v3_ui();
+    test_security_and_hardening();
 
     printf("atmegavm_tests: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;

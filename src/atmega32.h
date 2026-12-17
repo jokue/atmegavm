@@ -31,6 +31,11 @@ public:
     explicit atmega32(McuModel model = McuModel::ATmega32);
     ~atmega32() override;
 
+    atmega32(const atmega32 &) = delete;
+    atmega32 &operator=(const atmega32 &) = delete;
+    atmega32(atmega32 &&) = delete;
+    atmega32 &operator=(atmega32 &&) = delete;
+
     void connect_pins(const atmegavm::Atmega32Pins &pins);
     void disconnect_pins();
 

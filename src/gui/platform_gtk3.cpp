@@ -4,6 +4,7 @@
 #include <gdk/gdkkeysyms.h>
 
 #include <cctype>
+#include <clocale>
 #include <string>
 
 namespace {
@@ -92,6 +93,48 @@ std::string gtk_open_board_dialog(GtkWindow *parent) {
     return result;
 }
 
+std::string gtk_save_vcd_dialog(GtkWindow *parent) {
+    GtkWidget *dialog = gtk_file_chooser_dialog_new(
+        "Save VCD Logic Trace (.vcd)",
+        parent,
+        GTK_FILE_CHOOSER_ACTION_SAVE,
+        "_Cancel", GTK_RESPONSE_CANCEL,
+        "_Save", GTK_RESPONSE_ACCEPT,
+        nullptr);
+    gtk_file_chooser_set_do_overwrite_confirmation(GTK_FILE_CHOOSER(dialog), TRUE);
+    gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(dialog), "atmegavm_trace.vcd");
+
+    GtkFileFilter *vcd_filter = gtk_file_filter_new();
+    gtk_file_filter_set_name(vcd_filter, "VCD Trace (*.vcd)");
+    gtk_file_filter_add_pattern(vcd_filter, "*.vcd");
+    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), vcd_filter);
+
+    GtkFileFilter *all_filter = gtk_file_filter_new();
+    gtk_file_filter_set_name(all_filter, "All Files");
+    gtk_file_filter_add_pattern(all_filter, "*");
+    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), all_filter);
+
+    std::string result;
+    if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
+        char *fname = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
+        if (fname) {
+            result = fname;
+            g_free(fname);
+        }
+    }
+    gtk_widget_destroy(dialog);
+    return result;
+}
+
+void on_window_destroy(GtkWidget *, gpointer user_data) {
+    auto *st = static_cast<GtkGuiState *>(user_data);
+    if (st) {
+        st->window = nullptr;
+        st->area = nullptr;
+    }
+    gtk_main_quit();
+}
+
 gboolean on_draw(GtkWidget *, cairo_t *cr, gpointer user_data) {
     auto *st = static_cast<GtkGuiState *>(user_data);
     if (!st || !st->cb || !st->cb->get_pixels) {
@@ -156,7 +199,11 @@ gboolean on_motion(GtkWidget *, GdkEventMotion *ev, gpointer user_data) {
 gboolean on_key_press(GtkWidget *, GdkEventKey *ev, gpointer user_data) {
     auto *st = static_cast<GtkGuiState *>(user_data);
     if (ev->keyval == GDK_KEY_Escape) {
-        gtk_main_quit();
+        if (st && st->window) {
+            gtk_widget_destroy(st->window);
+        } else {
+            gtk_main_quit();
+        }
         return TRUE;
     }
     if (st && st->cb && st->cb->on_event) {
@@ -259,6 +306,8 @@ int run_platform_gui(const char *title, int width, int height, UiCallbacks &cb) 
         fprintf(stderr, "atmegavm: could not initialize GTK3 display (pass --headless for CLI mode).\n");
         return 1;
     }
+    // Keep '.' as decimal separator for snprintf/parsing regardless of system locale (e.g. de_DE)
+    std::setlocale(LC_NUMERIC, "C");
 
     GtkGuiState st{};
     st.cb = &cb;
@@ -277,7 +326,7 @@ int run_platform_gui(const char *title, int width, int height, UiCallbacks &cb) 
         GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK | GDK_POINTER_MOTION_MASK);
     gtk_container_add(GTK_CONTAINER(st.window), st.area);
 
-    g_signal_connect(st.window, "destroy", G_CALLBACK(gtk_main_quit), nullptr);
+    g_signal_connect(st.window, "destroy", G_CALLBACK(on_window_destroy), &st);
     g_signal_connect(st.window, "key-press-event", G_CALLBACK(on_key_press), &st);
     g_signal_connect(st.window, "key-release-event", G_CALLBACK(on_key_release), &st);
     g_signal_connect(st.window, "focus-out-event", G_CALLBACK(on_focus_out), &st);
@@ -291,6 +340,9 @@ int run_platform_gui(const char *title, int width, int height, UiCallbacks &cb) 
     };
     cb.request_open_board = [win = GTK_WINDOW(st.window)]() {
         return gtk_open_board_dialog(win);
+    };
+    cb.request_save_vcd = [win = GTK_WINDOW(st.window)]() {
+        return gtk_save_vcd_dialog(win);
     };
 
     if (cb.on_tick) {
@@ -306,6 +358,12 @@ int run_platform_gui(const char *title, int width, int height, UiCallbacks &cb) 
     }
     if (st.idle_id != 0) {
         g_source_remove(st.idle_id);
+    }
+    cb.request_open_file = nullptr;
+    cb.request_open_board = nullptr;
+    cb.request_save_vcd = nullptr;
+    if (st.window != nullptr) {
+        gtk_widget_destroy(st.window);
     }
     return 0;
 }

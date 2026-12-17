@@ -1,5 +1,6 @@
 #include "spicboard_ui.h"
 #include "firmware_loader.h"
+#include "path_util.h"
 
 #include <algorithm>
 #include <chrono>
@@ -727,8 +728,7 @@ int64_t now_ns() {
 }
 
 bool file_exists(const std::string &path) {
-    std::ifstream f(path);
-    return f.good();
+    return atmegavm::is_regular_file_path(path);
 }
 
 std::string to_lower_ascii(std::string s) {
@@ -1301,6 +1301,16 @@ void SpicboardUi::set_adc_noise(uint8_t lsb) {
     last_render_ns_ = 0;
 }
 
+void SpicboardUi::set_mcu_model(McuModel model) {
+    if (!mcu_ || mcu_->model() == model) return;
+    mcu_->set_model(model);
+    if (!loaded_image_.empty()) {
+        mcu_->flash_bytes(loaded_image_.data(), loaded_image_.size());
+    }
+    reset_mcu();
+    last_render_ns_ = 0;
+}
+
 void SpicboardUi::set_oled_rotate_180(bool rotated) {
     oled_rotate_180_ = rotated;
     last_render_ns_ = 0;
@@ -1325,6 +1335,10 @@ void SpicboardUi::set_open_file_handler(std::function<std::string()> fn) {
 
 void SpicboardUi::set_open_board_handler(std::function<std::string()> fn) {
     open_board_fn_ = std::move(fn);
+}
+
+void SpicboardUi::set_save_vcd_handler(std::function<std::string()> fn) {
+    save_vcd_fn_ = std::move(fn);
 }
 
 void SpicboardUi::sample_seg7() {
@@ -1448,10 +1462,15 @@ void SpicboardUi::handle_event(const UiEvent &ev) {
             if (mcu_->is_vcd_recording()) {
                 mcu_->stop_vcd();
                 usart_log_ += "[VCD] Stopped recording.\n";
-            } else if (mcu_->start_vcd("atmegavm_trace.vcd")) {
-                usart_log_ += "[VCD] Recording to atmegavm_trace.vcd (GTKWave).\n";
             } else {
-                usart_log_ += "[VCD ERR] Could not open atmegavm_trace.vcd\n";
+                std::string target = save_vcd_fn_ ? save_vcd_fn_() : std::string("atmegavm_trace.vcd");
+                if (!target.empty()) {
+                    if (mcu_->start_vcd(target)) {
+                        usart_log_ += "[VCD] Recording to " + target + " (GTKWave).\n";
+                    } else {
+                        usart_log_ += "[VCD ERR] Could not open " + target + "\n";
+                    }
+                }
             }
         } else if (rc_btn_clear_.contains(ev.x, ev.y)) {
             usart_log_.clear();

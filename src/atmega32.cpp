@@ -19,7 +19,8 @@ atmega32::~atmega32() {
 }
 
 void atmega32::teardown() {
-    if (!initialized_) return;
+    // Do not early-return on !initialized_: if an allocation throws partway through init(),
+    // teardown() must still free every already-allocated member (delete nullptr is a no-op).
     delete mvjit;   mvjit = nullptr;
     delete mvcpu;   mvcpu = nullptr;
     delete mvtwi;   mvtwi = nullptr;

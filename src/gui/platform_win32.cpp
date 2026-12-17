@@ -1,7 +1,11 @@
 #include "spicboard_ui.h"
+#include "../path_util.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
 #endif
 #include <windows.h>
 #include <windowsx.h>
@@ -9,6 +13,7 @@
 
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -28,36 +33,53 @@ int translate_vk(WPARAM vk) {
     return 0;
 }
 
-std::string win32_open_bin_dialog(HWND owner) {
+std::string win32_open_dialog(HWND owner, const wchar_t *filter, const wchar_t *title) {
     ReleaseCapture();
-    char filename[MAX_PATH]{};
-    OPENFILENAMEA ofn{};
+    std::vector<wchar_t> filename(4096u, L'\0');
+    OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = owner;
-    ofn.lpstrFilter = "AVR Firmware (*.elf;*.hex;*.bin)\0*.elf;*.hex;*.bin\0All Files (*.*)\0*.*\0";
-    ofn.lpstrFile = filename;
-    ofn.nMaxFile = MAX_PATH;
-    ofn.lpstrTitle = "Open AVR Firmware (.elf / .hex / .bin)";
+    ofn.lpstrFilter = filter;
+    ofn.lpstrFile = filename.data();
+    ofn.nMaxFile = static_cast<DWORD>(filename.size());
+    ofn.lpstrTitle = title;
     ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
-    if (GetOpenFileNameA(&ofn)) {
-        return std::string(filename);
+    if (GetOpenFileNameW(&ofn)) {
+        return atmegavm::utf8_from_wide(filename.data());
     }
     return {};
 }
 
+std::string win32_open_bin_dialog(HWND owner) {
+    return win32_open_dialog(
+        owner,
+        L"AVR Firmware (*.elf;*.hex;*.bin)\0*.elf;*.hex;*.bin\0All Files (*.*)\0*.*\0",
+        L"Open AVR Firmware (.elf / .hex / .bin)");
+}
+
 std::string win32_open_board_dialog(HWND owner) {
+    return win32_open_dialog(
+        owner,
+        L"Board Layout (*.board;*.json)\0*.board;*.json\0All Files (*.*)\0*.*\0",
+        L"Open Virtual Board Layout (.board / .json)");
+}
+
+std::string win32_save_vcd_dialog(HWND owner) {
     ReleaseCapture();
-    char filename[MAX_PATH]{};
-    OPENFILENAMEA ofn{};
+    std::vector<wchar_t> filename(4096u, L'\0');
+    static constexpr wchar_t kDefName[] = L"atmegavm_trace.vcd";
+    std::memcpy(filename.data(), kDefName, sizeof(kDefName));
+    OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = owner;
-    ofn.lpstrFilter = "Board Layout (*.board;*.json)\0*.board;*.json\0All Files (*.*)\0*.*\0";
-    ofn.lpstrFile = filename;
-    ofn.nMaxFile = MAX_PATH;
-    ofn.lpstrTitle = "Open Virtual Board Layout (.board / .json)";
-    ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
-    if (GetOpenFileNameA(&ofn)) {
-        return std::string(filename);
+    ofn.lpstrFilter = L"VCD Trace (*.vcd)\0*.vcd\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = filename.data();
+    ofn.nMaxFile = static_cast<DWORD>(filename.size());
+    ofn.lpstrDefExt = L"vcd";
+    ofn.lpstrTitle = L"Save VCD Logic Trace (.vcd)";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (GetSaveFileNameW(&ofn)) {
+        return atmegavm::utf8_from_wide(filename.data());
     }
     return {};
 }
@@ -186,6 +208,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 KillTimer(hwnd, st->timer_id);
                 st->timer_id = 0;
             }
+            SetWindowLongPtrA(hwnd, GWLP_USERDATA, 0);
             PostQuitMessage(0);
             return 0;
 
@@ -225,6 +248,7 @@ int run_platform_gui(const char *title, int width, int height, UiCallbacks &cb) 
         pos_x, pos_y, win_w, win_h,
         nullptr, nullptr, hinst, nullptr);
     if (!hwnd) {
+        UnregisterClassA(kClassName, hinst);
         return 1;
     }
 
@@ -241,6 +265,7 @@ int run_platform_gui(const char *title, int width, int height, UiCallbacks &cb) 
 
     cb.request_open_file  = [hwnd]() { return win32_open_bin_dialog(hwnd); };
     cb.request_open_board = [hwnd]() { return win32_open_board_dialog(hwnd); };
+    cb.request_save_vcd   = [hwnd]() { return win32_save_vcd_dialog(hwnd); };
 
     SetWindowLongPtrA(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&state));
     ShowWindow(hwnd, SW_SHOW);
@@ -282,5 +307,13 @@ int run_platform_gui(const char *title, int width, int height, UiCallbacks &cb) 
         }
     }
 
+    cb.request_open_file  = nullptr;
+    cb.request_open_board = nullptr;
+    cb.request_save_vcd   = nullptr;
+    if (IsWindow(hwnd)) {
+        SetWindowLongPtrA(hwnd, GWLP_USERDATA, 0);
+        DestroyWindow(hwnd);
+    }
+    UnregisterClassA(kClassName, hinst);
     return 0;
 }

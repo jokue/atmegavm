@@ -1,9 +1,11 @@
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include "atmega32.h"
 
-extern volatile int end;
+static_assert(std::atomic<bool>::is_always_lock_free, "SIGINT flag must be lock-free");
+extern std::atomic<bool> end;
 
 class machine {
 public:

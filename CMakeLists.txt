@@ -14,6 +14,7 @@ set_property(CACHE ATMEGAVM_GUI_BACKEND PROPERTY STRINGS auto win32 gtk3 none)
 option(ATMEGAVM_BUILD_TESTS "Build unit and JIT differential tests" ON)
 
 set(CORE_SOURCES
+        src/path_util.h
         src/signal_bus.cpp src/signal_bus.h
         src/board_config.cpp src/board_config.h
         src/firmware_loader.cpp src/firmware_loader.h
@@ -41,9 +42,15 @@ add_library(atmegavm_core STATIC ${CORE_SOURCES})
 target_include_directories(atmegavm_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
 if(MSVC)
-    target_compile_options(atmegavm_core PRIVATE /W4 /wd4100 /wd4244 /wd4267)
+    target_compile_options(atmegavm_core PRIVATE /W4 /wd4100 /wd4244 /wd4267 /GS)
 else()
     target_compile_options(atmegavm_core PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    if(UNIX AND NOT APPLE)
+        target_compile_options(atmegavm_core PRIVATE
+            -fstack-protector-strong -fPIE
+            $<$<NOT:$<CONFIG:Debug>>:-U_FORTIFY_SOURCE>
+            $<$<NOT:$<CONFIG:Debug>>:-D_FORTIFY_SOURCE=2>)
+    endif()
 endif()
 
 # Resolve GUI backend
@@ -97,9 +104,19 @@ elseif(RESOLVED_GUI STREQUAL "gtk3")
 endif()
 
 if(MSVC)
-    target_compile_options(atmegavm PRIVATE /W4 /wd4100)
+    target_compile_options(atmegavm PRIVATE /W4 /wd4100 /GS)
+    # Note: /guard:cf is intentionally omitted because the x86-64 JIT executes indirect calls
+    # into dynamically allocated code pages without SetProcessValidCallTargets.
+    target_link_options(atmegavm PRIVATE /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA)
 else()
     target_compile_options(atmegavm PRIVATE -Wall -Wextra)
+    if(UNIX AND NOT APPLE)
+        target_compile_options(atmegavm PRIVATE
+            -fstack-protector-strong -fPIE
+            $<$<NOT:$<CONFIG:Debug>>:-U_FORTIFY_SOURCE>
+            $<$<NOT:$<CONFIG:Debug>>:-D_FORTIFY_SOURCE=2>)
+        target_link_options(atmegavm PRIVATE -pie -Wl,-z,relro,-z,now -Wl,-z,noexecstack)
+    endif()
 endif()
 
 if(ATMEGAVM_BUILD_TESTS)
@@ -107,9 +124,17 @@ if(ATMEGAVM_BUILD_TESTS)
     add_executable(atmegavm_tests tests/test_atmegavm.cpp)
     target_link_libraries(atmegavm_tests PRIVATE atmegavm_core)
     if(MSVC)
-        target_compile_options(atmegavm_tests PRIVATE /W4 /wd4100)
+        target_compile_options(atmegavm_tests PRIVATE /W4 /wd4100 /GS)
+        target_link_options(atmegavm_tests PRIVATE /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA)
     else()
         target_compile_options(atmegavm_tests PRIVATE -Wall -Wextra)
+        if(UNIX AND NOT APPLE)
+            target_compile_options(atmegavm_tests PRIVATE
+                -fstack-protector-strong -fPIE
+                $<$<NOT:$<CONFIG:Debug>>:-U_FORTIFY_SOURCE>
+                $<$<NOT:$<CONFIG:Debug>>:-D_FORTIFY_SOURCE=2>)
+            target_link_options(atmegavm_tests PRIVATE -pie -Wl,-z,relro,-z,now -Wl,-z,noexecstack)
+        endif()
     endif()
     add_test(
         NAME atmegavm_unit_tests

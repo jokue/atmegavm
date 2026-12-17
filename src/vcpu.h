@@ -317,7 +317,11 @@ class vcpu {
 
 public:
 
-    vcpu(vbus *bus);
+    explicit vcpu(vbus *bus);
+    vcpu(const vcpu &) = delete;
+    vcpu &operator=(const vcpu &) = delete;
+    vcpu(vcpu &&) = delete;
+    vcpu &operator=(vcpu &&) = delete;
 
     void step();
     void reset();
@@ -370,7 +374,9 @@ private:
 
     vbus *bus = nullptr;
     uint8_t *ram_ptr = nullptr;
+    static constexpr uint64_t kMaxDiagLogs = 64u;
     uint64_t unknown_opcode_count = 0;
+    uint64_t oob_log_count_ = 0;
     uint64_t total_cycles_ = 0;
     uint8_t last_cycles_ = 0;
     uint16_t sram_start_ = 0x0060u;

@@ -1,11 +1,12 @@
 #include "board_config.h"
+#include "path_util.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
-#include <fstream>
 #include <limits>
+#include <locale>
 #include <map>
 #include <sstream>
 
@@ -236,13 +237,22 @@ private:
                 src_[pos_] == 'e' || src_[pos_] == 'E' || src_[pos_] == '+' || src_[pos_] == '-')) {
             ++pos_;
         }
-        char *endp = nullptr;
-        out.num = std::strtod(src_.c_str() + start, &endp);
-        if (!endp || endp == src_.c_str() + start || !std::isfinite(out.num)) {
+        std::string token = src_.substr(start, pos_ - start);
+        if (token.empty() || token == "-") {
             err = "Invalid number at offset " + std::to_string(start);
             return false;
         }
-        pos_ = static_cast<size_t>(endp - src_.c_str());
+        // Parse strictly in the classic "C" locale so GTK3/system LC_NUMERIC (e.g. de_DE)
+        // never rejects JSON decimal dots.
+        std::istringstream iss(token);
+        iss.imbue(std::locale::classic());
+        double val = 0.0;
+        iss >> val;
+        if (iss.fail() || !iss.eof() || !std::isfinite(val)) {
+            err = "Invalid number at offset " + std::to_string(start);
+            return false;
+        }
+        out.num = val;
         out.type = JsonVal::Type::Number;
         return true;
     }
@@ -621,6 +631,20 @@ bool load_board_config_from_string(const std::string &json_text, BoardConfig &ou
         return false;
     }
 
+    constexpr size_t kMaxComponents = 256u;
+    if (comps->arr.size() > kMaxComponents) {
+        err = "Too many components in .board file (max " + std::to_string(kMaxComponents) + ")";
+        return false;
+    }
+    auto check_component_budget = [&](size_t add) -> bool {
+        size_t total = cfg.leds.size() + cfg.seg7s.size() + cfg.buttons.size() + cfg.analogs.size();
+        if (add > kMaxComponents || total > kMaxComponents - add) {
+            err = "Too many components in .board file (max " + std::to_string(kMaxComponents) + ")";
+            return false;
+        }
+        return true;
+    };
+
     for (size_t idx = 0; idx < comps->arr.size(); ++idx) {
         const JsonVal &c = comps->arr[idx];
         if (c.type != JsonVal::Type::Object) {
@@ -630,6 +654,7 @@ bool load_board_config_from_string(const std::string &json_text, BoardConfig &ou
         std::string type = to_lower(c.get_str("type"));
 
         if (type == "led") {
+            if (!check_component_budget(1u)) return false;
             LedSpec led;
             led.label = c.get_str("label", "LED" + std::to_string(cfg.leds.size()));
             if (!PinRef::parse(c.get_str("pin"), led.pin)) {
@@ -646,6 +671,7 @@ bool load_board_config_from_string(const std::string &json_text, BoardConfig &ou
                 err = "led_bar requires a 'pins' array";
                 return false;
             }
+            if (!check_component_budget(pins->arr.size())) return false;
             std::string prefix = c.get_str("label", "L");
             std::string act = to_lower(c.get_str("active", "high"));
             bool active_low = (act == "low");
@@ -664,6 +690,7 @@ bool load_board_config_from_string(const std::string &json_text, BoardConfig &ou
                 cfg.leds.push_back({prefix + std::to_string(i), pr, active_low, r, g, b});
             }
         } else if (type == "button" || type == "switch") {
+            if (!check_component_budget(1u)) return false;
             ButtonSpec btn;
             btn.label = c.get_str("label", (type == "switch" ? "SW" : "BTN") + std::to_string(cfg.buttons.size()));
             if (!PinRef::parse(c.get_str("pin"), btn.pin)) {
@@ -695,6 +722,7 @@ bool load_board_config_from_string(const std::string &json_text, BoardConfig &ou
             }
             cfg.buttons.push_back(btn);
         } else if (type == "seg7" || type == "7seg") {
+            if (!check_component_budget(1u)) return false;
             Seg7Spec seg;
             seg.label = c.get_str("label", "D" + std::to_string(cfg.seg7s.size()));
             std::string common = to_lower(c.get_str("common", "anode"));
@@ -737,6 +765,7 @@ bool load_board_config_from_string(const std::string &json_text, BoardConfig &ou
             }
             cfg.seg7s.push_back(seg);
         } else if (type == "poti" || type == "analog" || type == "sensor") {
+            if (!check_component_budget(1u)) return false;
             AnalogSpec an;
             an.label = c.get_str("label", "ADC" + std::to_string(cfg.analogs.size()));
             std::string pstr = to_upper(c.get_str("pin", cfg.mcu == McuModel::ATmega328PB ? "PC0" : "PA0"));
@@ -761,14 +790,13 @@ bool load_board_config_from_string(const std::string &json_text, BoardConfig &ou
 }
 
 bool load_board_config_from_file(const std::string &path, BoardConfig &out, std::string &err) {
-    std::ifstream f(path);
-    if (!f.good()) {
-        err = "Could not open board file: " + path;
+    constexpr size_t kMaxBoardFileBytes = 1u * 1024u * 1024u; // 1 MiB
+    std::vector<uint8_t> buf;
+    if (!read_file_bounded(path, kMaxBoardFileBytes, buf, err)) {
         return false;
     }
-    std::ostringstream ss;
-    ss << f.rdbuf();
-    return load_board_config_from_string(ss.str(), out, err);
+    std::string text(reinterpret_cast<const char *>(buf.data()), buf.size());
+    return load_board_config_from_string(text, out, err);
 }
 
 bool load_board_preset_or_file(const std::string &spec, BoardConfig &out, std::string &err) {

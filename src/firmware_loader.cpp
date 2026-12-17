@@ -1,15 +1,15 @@
 #include "firmware_loader.h"
+#include "path_util.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cstring>
-#include <fstream>
-#include <iterator>
 
 namespace atmegavm {
 namespace {
 
 constexpr size_t kMaxFlashBytes = 32u * 1024u;
+constexpr size_t kMaxFirmwareFileBytes = 16u * 1024u * 1024u; // 16 MiB (room for ELF debug info)
 
 uint16_t rd16_le(const uint8_t *p) {
     return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8u);
@@ -136,8 +136,11 @@ bool load_elf32(const uint8_t *data, size_t size, LoadedFirmware &out, std::stri
                     uint32_t sh_offset = rd32_le(sh + 16u);
                     uint32_t sh_size = rd32_le(sh + 20u);
                     if (sh_name >= shstr_sz) continue;
+                    constexpr size_t kMaxSectionNameLen = 64u;
                     std::string sname;
-                    for (uint32_t k = sh_name; k < shstr_sz && data[shstr_off + k] != 0u; ++k) {
+                    for (uint32_t k = sh_name;
+                         k < shstr_sz && data[shstr_off + k] != 0u && sname.size() < kMaxSectionNameLen;
+                         ++k) {
                         sname.push_back(static_cast<char>(data[shstr_off + k]));
                     }
                     if ((sname == ".data" || sname == ".bss") && sh_size > 0u) {
@@ -151,17 +154,22 @@ bool load_elf32(const uint8_t *data, size_t size, LoadedFirmware &out, std::stri
                             const uint8_t *note = data + sh_offset;
                             uint32_t namesz = rd32_le(note + 0u);
                             uint32_t descsz = rd32_le(note + 4u);
-                            uint32_t name_aligned = (namesz + 3u) & ~3u;
-                            uint32_t desc_off = 12u + name_aligned;
+                            uint64_t name_aligned = (static_cast<uint64_t>(namesz) + 3ull) & ~3ull;
+                            uint64_t desc_off = 12ull + name_aligned;
                             // AVR deviceinfo descriptor: 8 x uint32 (32 bytes) followed by NUL-terminated strings
-                            if (desc_off + descsz <= sh_size && descsz > 32u) {
-                                uint32_t strtab_off = desc_off + 32u;
-                                for (uint32_t k = strtab_off; k < desc_off + descsz; ) {
+                            if (desc_off <= sh_size && descsz > 32u && descsz <= sh_size - desc_off) {
+                                uint64_t desc_end = desc_off + descsz;
+                                uint64_t strtab_off = desc_off + 32ull;
+                                constexpr size_t kMaxTokenLen = 128u;
+                                for (uint64_t k = strtab_off; k < desc_end; ) {
                                     std::string tok;
-                                    while (k < desc_off + descsz && note[k] != 0u) {
-                                        tok.push_back(static_cast<char>(note[k++]));
+                                    while (k < desc_end && note[k] != 0u) {
+                                        if (tok.size() < kMaxTokenLen) {
+                                            tok.push_back(static_cast<char>(note[k]));
+                                        }
+                                        ++k;
                                     }
-                                    ++k;
+                                    if (k < desc_end) ++k;
                                     if (!tok.empty()) {
                                         classify_device_name(tok, out);
                                         if (out.has_detected_mcu) break;
@@ -254,9 +262,9 @@ bool load_ihex(const uint8_t *data, size_t size, LoadedFirmware &out, std::strin
         uint16_t addr = static_cast<uint16_t>((static_cast<uint16_t>(addr_hi) << 8u) | addr_lo);
         if (rtype == 0x00u) {
             for (uint8_t i = 0; i < count; ++i) {
-                uint32_t dst = base_addr + addr + i;
+                uint64_t dst = static_cast<uint64_t>(base_addr) + addr + i;
                 if (dst < kMaxFlashBytes) {
-                    flash[dst] = payload[i];
+                    flash[static_cast<size_t>(dst)] = payload[i];
                     max_end = std::max(max_end, static_cast<size_t>(dst) + 1u);
                     saw_data = true;
                 }
@@ -322,12 +330,10 @@ bool load_firmware_bytes(const uint8_t *data, size_t size, const std::string &fi
 }
 
 bool load_firmware_file(const std::string &path, LoadedFirmware &out, std::string &err) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file.good()) {
-        err = "Could not open firmware file: " + path;
+    std::vector<uint8_t> buf;
+    if (!read_file_bounded(path, kMaxFirmwareFileBytes, buf, err)) {
         return false;
     }
-    std::vector<uint8_t> buf((std::istreambuf_iterator<char>(file)), {});
     return load_firmware_bytes(buf.data(), buf.size(), path, out, err);
 }
 

@@ -19,20 +19,39 @@
 #endif
 #endif
 
+#if ATMEGAVM_JIT_SUPPORTED
+// C-callable helpers invoked from generated x86-64 JIT code.
+// Marked noexcept + try/catch because generated JIT frames carry no host unwind metadata.
+extern "C" {
+static uint32_t jit_helper_fallback_step(vcpu *cpu, uint32_t pc) noexcept {
+    try {
+        return cpu->step_from_pc(static_cast<uint16_t>(pc));
+    } catch (...) {
+        cpu->request_jit_break();
+        return pc;
+    }
+}
+
+static uint32_t jit_helper_slow_load(vcpu *cpu, uint32_t addr) noexcept {
+    try {
+        return cpu->read_data_byte(static_cast<uint16_t>(addr));
+    } catch (...) {
+        cpu->request_jit_break();
+        return 0u;
+    }
+}
+
+static void jit_helper_slow_store(vcpu *cpu, uint32_t addr, uint32_t val) noexcept {
+    try {
+        cpu->write_data_byte(static_cast<uint16_t>(addr), static_cast<uint8_t>(val));
+    } catch (...) {
+        cpu->request_jit_break();
+    }
+}
+}
+#endif
+
 namespace {
-
-// C-callable helpers invoked from generated x86-64 JIT code
-uint32_t jit_helper_fallback_step(vcpu *cpu, uint32_t pc) {
-    return cpu->step_from_pc(static_cast<uint16_t>(pc));
-}
-
-uint32_t jit_helper_slow_load(vcpu *cpu, uint32_t addr) {
-    return cpu->read_data_byte(static_cast<uint16_t>(addr));
-}
-
-void jit_helper_slow_store(vcpu *cpu, uint32_t addr, uint32_t val) {
-    cpu->write_data_byte(static_cast<uint16_t>(addr), static_cast<uint8_t>(val));
-}
 
 #if ATMEGAVM_JIT_SUPPORTED
 
@@ -71,9 +90,13 @@ public:
 
     uint8_t *cur() const { return buf_ + pos_; }
     size_t remaining() const { return (pos_ < cap_) ? (cap_ - pos_) : 0; }
+    bool overflowed() const { return overflow_; }
 
     void u8(uint8_t b) {
-        assert(pos_ < cap_);
+        if (pos_ >= cap_) {
+            overflow_ = true;
+            return;
+        }
         buf_[pos_++] = b;
     }
 
@@ -95,9 +118,16 @@ public:
     }
 
     static void patch_rel32(uint8_t *disp32_ptr, uint8_t *target) {
+        if (!disp32_ptr || !target) return;
         intptr_t diff = target - (disp32_ptr + 4);
         int32_t rel = static_cast<int32_t>(diff);
         std::memcpy(disp32_ptr, &rel, sizeof(rel));
+    }
+
+    void patch_local_rel32(uint8_t *disp32_ptr, uint8_t *target) const {
+        if (overflow_ || !disp32_ptr || !target) return;
+        if (disp32_ptr < buf_ || static_cast<size_t>(disp32_ptr - buf_) + 4u > cap_) return;
+        patch_rel32(disp32_ptr, target);
     }
 
     void emit_rex(bool w, bool r, bool x, bool b, bool force = false) {
@@ -181,13 +211,13 @@ public:
         u8(0x45); u8(0x89); u8(0x5C); u8(0x24); u8(0x14); // mov dword ptr [r12 + 0x14], r11d
         // Convert exact steps into exact AVR cycles once on loop exit: (steps / block_steps) * taken_cycles - adj
         if (taken_cycles != block_steps) {
-            u8(0x31); u8(0xD2);                         // xor edx, edx
-            u8(0xB9); u32(block_steps);                 // mov ecx, block_steps
-            u8(0xF7); u8(0xF1);                         // div ecx
-            u8(0x69); u8(0xC0); u32(taken_cycles);      // imul eax, eax, taken_cycles
+            u8(0x31); u8(0xD2);                               // xor edx, edx
+            u8(0xB9); u32(block_steps);                       // mov ecx, block_steps
+            u8(0xF7); u8(0xF1);                               // div ecx
+            u8(0x48); u8(0x69); u8(0xC0); u32(taken_cycles);  // imul rax, rax, taken_cycles (64-bit)
         }
         if (fallthrough_adjust != 0u) {
-            u8(0x83); u8(0xE8); u8(fallthrough_adjust); // sub eax, adj
+            u8(0x48); u8(0x83); u8(0xE8); u8(fallthrough_adjust); // sub rax, adj (64-bit)
         }
         u8(0x49); u8(0x01); u8(0x44); u8(0x24); u8(0x20); // add qword ptr [r12 + 0x20], rax
     }
@@ -208,6 +238,13 @@ public:
     void restore_loop_budget() {
         u8(0x44); u8(0x8B); u8(0x54); u8(0x24); u8(0x20); // mov r10d, [rsp + 0x20]
         u8(0x44); u8(0x8B); u8(0x5C); u8(0x24); u8(0x28); // mov r11d, [rsp + 0x28]
+        // If a slow-path helper called request_jit_break() (ctx->budget <= 0), shift both
+        // r10d and r11d down by r11d so (r10d - r11d) stays exact while the loop exits
+        // immediately after the current iteration. Preserves EAX (slow-load return value).
+        u8(0x41); u8(0x83); u8(0x7C); u8(0x24); u8(0x14); u8(0x00); // cmp dword ptr [r12 + 0x14], 0
+        u8(0x7F); u8(0x06);                                         // jg +6
+        u8(0x45); u8(0x29); u8(0xDA);                               // sub r10d, r11d
+        u8(0x45); u8(0x31); u8(0xDB);                               // xor r11d, r11d
     }
 
     // --- General register / RAM movement (ZERO EFLAGS modified!) ---
@@ -392,7 +429,7 @@ public:
         u8(0xE9);
         uint8_t *patch = cur();
         u32(0);
-        if (target) patch_rel32(patch, target);
+        if (target) patch_local_rel32(patch, target);
         return patch;
     }
 
@@ -400,7 +437,7 @@ public:
         u8(0x0F); u8(cc_second_byte);
         uint8_t *patch = cur();
         u32(0);
-        if (target) patch_rel32(patch, target);
+        if (target) patch_local_rel32(patch, target);
         return patch;
     }
 
@@ -551,6 +588,7 @@ private:
     uint8_t *buf_;
     size_t cap_;
     size_t &pos_;
+    bool overflow_ = false;
 };
 
 // SREG bit masks
@@ -1364,18 +1402,20 @@ vjit::~vjit() {
 
 void vjit::alloc_code_buffer() {
 #if ATMEGAVM_JIT_SUPPORTED
+    // Allocate RW only (W^X): toggled to RX once stubs/blocks are finalized.
 #ifdef _WIN32
     code_buf_ = static_cast<uint8_t *>(
-        VirtualAlloc(nullptr, kCodeBufSize, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        VirtualAlloc(nullptr, kCodeBufSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
 #else
-    void *p = mmap(nullptr, kCodeBufSize, PROT_READ | PROT_WRITE | PROT_EXEC,
+    void *p = mmap(nullptr, kCodeBufSize, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     code_buf_ = (p == MAP_FAILED) ? nullptr : static_cast<uint8_t *>(p);
 #endif
     if (!code_buf_) {
-        fprintf(stderr, "vjit: failed to allocate executable code buffer; falling back to interpreter.\n");
+        fprintf(stderr, "vjit: failed to allocate code buffer; falling back to interpreter.\n");
     }
     code_pos_ = 0;
+    code_writable_ = (code_buf_ != nullptr);
 #endif
 }
 
@@ -1389,6 +1429,42 @@ void vjit::free_code_buffer() {
 #endif
         code_buf_ = nullptr;
     }
+    shared_epilogue_ = nullptr;
+    code_pos_ = 0;
+    code_writable_ = false;
+#endif
+}
+
+bool vjit::set_code_writable(bool writable) {
+#if ATMEGAVM_JIT_SUPPORTED
+    if (!code_buf_) {
+        return false;
+    }
+    if (code_writable_ == writable) {
+        return true;
+    }
+#ifdef _WIN32
+    DWORD old_prot = 0;
+    DWORD prot = writable ? PAGE_READWRITE : PAGE_EXECUTE_READ;
+    if (!VirtualProtect(code_buf_, kCodeBufSize, prot, &old_prot)) {
+        fprintf(stderr, "vjit: VirtualProtect failed; disabling JIT and falling back to interpreter.\n");
+        return false;
+    }
+    if (!writable) {
+        FlushInstructionCache(GetCurrentProcess(), code_buf_, kCodeBufSize);
+    }
+#else
+    int prot = writable ? (PROT_READ | PROT_WRITE) : (PROT_READ | PROT_EXEC);
+    if (mprotect(code_buf_, kCodeBufSize, prot) != 0) {
+        fprintf(stderr, "vjit: mprotect failed; disabling JIT and falling back to interpreter.\n");
+        return false;
+    }
+#endif
+    code_writable_ = writable;
+    return true;
+#else
+    (void) writable;
+    return false;
 #endif
 }
 
@@ -1398,9 +1474,16 @@ void vjit::init_shared_stubs() {
         shared_epilogue_ = nullptr;
         return;
     }
+    if (!set_code_writable(true)) {
+        free_code_buffer();
+        return;
+    }
     X64Emitter e(code_buf_, kCodeBufSize, code_pos_);
     shared_epilogue_ = e.cur();
     e.emit_epilogue();
+    if (e.overflowed() || !set_code_writable(false)) {
+        free_code_buffer();
+    }
 #endif
 }
 
@@ -1425,6 +1508,9 @@ vjit::CompiledBlock vjit::compile_block(uint16_t start_pc) {
     (void) start_pc;
     return CompiledBlock{};
 #else
+    if (!code_buf_ || !shared_epilogue_) {
+        return CompiledBlock{};
+    }
     start_pc &= 0x3FFFu;
     if (cache_[start_pc].ext_entry != nullptr) {
         return cache_[start_pc];
@@ -1432,6 +1518,9 @@ vjit::CompiledBlock vjit::compile_block(uint16_t start_pc) {
 
     if (code_pos_ + 32768u >= kCodeBufSize) {
         invalidate();
+        if (!code_buf_ || !shared_epilogue_) {
+            return CompiledBlock{};
+        }
     }
 
     // 1. Decode a Basic Block starting at start_pc
@@ -1565,21 +1654,21 @@ vjit::CompiledBlock vjit::compile_block(uint16_t start_pc) {
         stats_.self_loops_optimized++;
     }
 
-    // 5. Emit x86-64 machine code
+    // 5. Emit x86-64 machine code (W^X: temporarily toggle code buffer to RW)
+    if (!set_code_writable(true)) {
+        free_code_buffer();
+        invalidate();
+        return CompiledBlock{};
+    }
     X64Emitter e(code_buf_, kCodeBufSize, code_pos_);
     CompiledBlock blk{};
     blk.ext_entry = e.cur();
     e.emit_prologue();
     blk.body_entry = e.cur();
 
-    // Register block immediately so chained jumps can target body_entry
+    // Register block so intra-block/self-chained jumps resolve to body_entry;
+    // incoming pending_patches_ are applied only after verifying !e.overflowed().
     cache_[start_pc] = blk;
-
-    for (const PatchSite &site : pending_patches_[start_pc]) {
-        X64Emitter::patch_rel32(site.disp32_ptr, blk.body_entry);
-        stats_.patched_jumps++;
-    }
-    pending_patches_[start_pc].clear();
 
     const uint32_t sram_start = cpu_->sram_start();
     const uint32_t sram_size = (cpu_->data_space_size() > sram_start)
@@ -1650,12 +1739,14 @@ vjit::CompiledBlock vjit::compile_block(uint16_t start_pc) {
             e.jmp_rel32(cache_[target_pc].body_entry);
         } else {
             uint8_t *patch = e.jmp_rel32();
-            pending_patches_[target_pc].push_back(PatchSite{patch});
-            X64Emitter::patch_rel32(patch, e.cur());
+            if (!e.overflowed()) {
+                pending_patches_[target_pc].push_back(PatchSite{patch});
+            }
+            e.patch_local_rel32(patch, e.cur());
         }
 
         if (budget_out != nullptr) {
-            X64Emitter::patch_rel32(budget_out, e.cur());
+            e.patch_local_rel32(budget_out, e.cur());
         }
         e.mov_ctx_pc_imm32(target_pc);
         e.jmp_rel32(shared_epilogue_);
@@ -1706,7 +1797,7 @@ vjit::CompiledBlock vjit::compile_block(uint16_t start_pc) {
                 emit_transition(branch_fall_pc, /*already_committed_budget=*/true, 0u);
 
                 // Cold final iteration (budget <= 0 after this iter): materialize SREG & return to C++
-                X64Emitter::patch_rel32(to_cold_iter, e.cur());
+                e.patch_local_rel32(to_cold_iter, e.cur());
                 emit_producer_op(e, rc, prod, false);
                 uint8_t *to_cold_taken = e.jcc_rel32(jcc_op);
 
@@ -1718,7 +1809,7 @@ vjit::CompiledBlock vjit::compile_block(uint16_t start_pc) {
                 e.jmp_rel32(shared_epilogue_);
 
                 // Cold taken exit
-                X64Emitter::patch_rel32(to_cold_taken, e.cur());
+                e.patch_local_rel32(to_cold_taken, e.cur());
                 emit_save_flags_for_producer(e, prod);
                 rc.emit_flush(e);
                 e.commit_loop_budget(block_steps, native_cycles_taken, 0u);
@@ -1735,7 +1826,7 @@ vjit::CompiledBlock vjit::compile_block(uint16_t start_pc) {
                 emit_transition(branch_fall_pc, false, native_cycles_fall);
 
                 // Taken path (EFLAGS still live from prod!)
-                X64Emitter::patch_rel32(to_taken, e.cur());
+                e.patch_local_rel32(to_taken, e.cur());
                 emit_save_flags_for_producer(e, prod);
                 emit_transition(branch_taken_pc, false, native_cycles_taken);
             }
@@ -1980,10 +2071,10 @@ vjit::CompiledBlock vjit::compile_block(uint16_t start_pc) {
                         rc.store_byte_from(e, dst, kRegRax);
                     }
                     uint8_t *done = e.jmp_rel32();
-                    X64Emitter::patch_rel32(slow, e.cur());
+                    e.patch_local_rel32(slow, e.cur());
                     emit_slow_load_wrapper();
                     rc.store_byte_from(e, dst, kRegRax);
-                    X64Emitter::patch_rel32(done, e.cur());
+                    e.patch_local_rel32(done, e.cur());
                 }
                 stats_.native_insns_compiled++;
                 break;
@@ -2014,10 +2105,10 @@ vjit::CompiledBlock vjit::compile_block(uint16_t start_pc) {
                         e.mov_ram_rax_r8(kRegRdx);
                     }
                     uint8_t *done = e.jmp_rel32();
-                    X64Emitter::patch_rel32(slow, e.cur());
+                    e.patch_local_rel32(slow, e.cur());
                     rc.load_byte_to(e, kRegRdx, src);
                     emit_slow_store_wrapper();
-                    X64Emitter::patch_rel32(done, e.cur());
+                    e.patch_local_rel32(done, e.cur());
                 }
                 stats_.native_insns_compiled++;
                 break;
@@ -2036,13 +2127,13 @@ vjit::CompiledBlock vjit::compile_block(uint16_t start_pc) {
                     e.mov_ram_rax_r8(kRegRdx);
                 }
                 uint8_t *done = e.jmp_rel32();
-                X64Emitter::patch_rel32(slow, e.cur());
+                e.patch_local_rel32(slow, e.cur());
                 // Preserve original SP across slow store (handles SP == 0x5D / 0x5E aliasing!)
                 e.spill_eax_slot();
                 rc.load_byte_to(e, kRegRdx, src);
                 emit_slow_store_wrapper();
                 e.restore_eax_slot();
-                X64Emitter::patch_rel32(done, e.cur());
+                e.patch_local_rel32(done, e.cur());
                 e.sub_r16_imm8(kRegRax, 1u);
                 e.mov_ram16_r16(0x5Du, kRegRax);
                 stats_.native_insns_compiled++;
@@ -2064,10 +2155,10 @@ vjit::CompiledBlock vjit::compile_block(uint16_t start_pc) {
                     rc.store_byte_from(e, dst, kRegRax);
                 }
                 uint8_t *done = e.jmp_rel32();
-                X64Emitter::patch_rel32(slow, e.cur());
+                e.patch_local_rel32(slow, e.cur());
                 emit_slow_load_wrapper();
                 rc.store_byte_from(e, dst, kRegRax);
-                X64Emitter::patch_rel32(done, e.cur());
+                e.patch_local_rel32(done, e.cur());
                 stats_.native_insns_compiled++;
                 break;
             }
@@ -2116,7 +2207,7 @@ vjit::CompiledBlock vjit::compile_block(uint16_t start_pc) {
                 e.test_ram_imm8(0x5Fu, flag_mask);
                 uint8_t *to_taken = branch_if_set ? e.jnz_rel32() : e.jz_rel32();
                 emit_transition(branch_fall_pc, false, native_cycles_fall);
-                X64Emitter::patch_rel32(to_taken, e.cur());
+                e.patch_local_rel32(to_taken, e.cur());
                 emit_transition(branch_taken_pc, false, native_cycles_taken);
                 emitted_exit = true;
                 break;
@@ -2150,7 +2241,7 @@ vjit::CompiledBlock vjit::compile_block(uint16_t start_pc) {
     if (!sram_guard_bails.empty()) {
         uint8_t *bail_target = e.cur();
         for (uint8_t *site : sram_guard_bails) {
-            X64Emitter::patch_rel32(site, bail_target);
+            e.patch_local_rel32(site, bail_target);
         }
         // Speculative SRAM guard failed (e.g., Y/Z aliases SREG 0x5F or R28..R31):
         // Execute 1 step in the exact interpreter (advancing to start_pc+1) and return.
@@ -2159,6 +2250,23 @@ vjit::CompiledBlock vjit::compile_block(uint16_t start_pc) {
         e.add_ctx_steps_imm8(1u);
         e.sub_ctx_budget_imm8(1u);
         e.jmp_rel32(shared_epilogue_);
+    }
+
+    if (e.overflowed()) {
+        invalidate();
+        return CompiledBlock{};
+    }
+
+    for (const PatchSite &site : pending_patches_[start_pc]) {
+        e.patch_local_rel32(site.disp32_ptr, blk.body_entry);
+        stats_.patched_jumps++;
+    }
+    pending_patches_[start_pc].clear();
+
+    if (!set_code_writable(false)) {
+        free_code_buffer();
+        invalidate();
+        return CompiledBlock{};
     }
 
     stats_.compiled_blocks++;
@@ -2190,6 +2298,11 @@ uint64_t vjit::run(int32_t budget) {
     ctx.budget = budget;
     ctx.steps_run = 0;
     ctx.cycles_run = 0;
+    struct BudgetGuard {
+        vcpu *cpu;
+        ~BudgetGuard() { cpu->set_active_jit_budget(nullptr); }
+    } budget_guard{cpu_};
+    (void) budget_guard;
     cpu_->set_active_jit_budget(&ctx.budget);
 
     while (ctx.budget > 0) {
@@ -2198,18 +2311,23 @@ uint64_t vjit::run(int32_t budget) {
         if (blk.ext_entry == nullptr) {
             blk = compile_block(pc);
         }
-        auto fn = reinterpret_cast<JitBlockFn>(blk.ext_entry);
-        fn(&ctx);
-        if (ctx.cycles_run > 0u) {
-            cpu_->add_cycles(ctx.cycles_run);
-            ctx.cycles_run = 0;
+        if (blk.ext_entry == nullptr) {
+            ctx.pc = cpu_->step_from_pc(pc);
+            ctx.steps_run++;
+            ctx.budget--;
+        } else {
+            auto fn = reinterpret_cast<JitBlockFn>(blk.ext_entry);
+            fn(&ctx);
+            if (ctx.cycles_run > 0u) {
+                cpu_->add_cycles(ctx.cycles_run);
+                ctx.cycles_run = 0;
+            }
         }
         if (cpu_->is_sleeping() || cpu_->consume_jit_break()) {
             break;
         }
     }
 
-    cpu_->set_active_jit_budget(nullptr);
     cpu_->set_pc(static_cast<uint16_t>(ctx.pc & 0x3FFFu));
     return ctx.steps_run;
 #endif

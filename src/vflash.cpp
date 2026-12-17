@@ -56,7 +56,9 @@ void vflash::load_info(int addr, uint16_t **memp) {
     if (addr >= addr_begin && addr <= addr_end) {
         addr = addr - addr_begin;
         addr = (addr >> PAGE_OFFSET) << PAGE_OFFSET;
-        *memp = &rom[addr];
+        if (addr >= 0 && static_cast<uint32_t>(addr) + (1u << PAGE_OFFSET) <= FLASH_SIZE) {
+            *memp = &rom[addr];
+        }
     }
 }
 
