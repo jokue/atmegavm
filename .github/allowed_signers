@@ -1,0 +1,6 @@
+# Trusted YubiKey FIDO2/SSH signing keys (public keys only)
+# Used by GitHub Actions (release.yml) and local git verification for commits, tags, and release checksums.
+# Primary YubiKey
+7059927+jokue@users.noreply.github.com namespaces="git,file" sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIIXNbNeuqyDU9yAozWX4SjJl2MJz0rsCid1LX2PcpKNEAAAABHNzaDo=
+# Backup YubiKey
+7059927+jokue@users.noreply.github.com namespaces="git,file" sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAICgugcfIONEHMCLibRWBfGQ6SnhJODpdp97y+eeEGhfxAAAABHNzaDo=

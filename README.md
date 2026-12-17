@@ -175,9 +175,37 @@ Place `<firmware>.board` next to `<firmware>.bin` (or pass `--board myboard.boar
 
 ---
 
+## Releases & Verification
+
+Tagged releases (`v*`) are built automatically on GitHub Actions by [`.github/workflows/release.yml`](.github/workflows/release.yml) only after verifying that both the annotated Git tag and the tagged commit carry a valid **FIDO2/SSH hardware signature** from a trusted key in [`.github/allowed_signers`](.github/allowed_signers) (primary and backup YubiKey).
+
+Every release includes `SHA256SUMS.txt` and signed **GitHub Artifact Attestations** (Sigstore / SLSA build provenance) proving each archive was built directly from this repository and commit:
+
+```bash
+# 1. Verify GitHub build provenance (requires GitHub CLI)
+gh attestation verify atmegavm-v0.1.0-windows-x64.zip --owner jokue
+gh attestation verify atmegavm-v0.1.0-linux-x64.tar.gz --owner jokue
+
+# 2. Verify SHA-256 checksums
+sha256sum -c --ignore-missing SHA256SUMS.txt
+
+# 3. Verify the release tag / commit signature against the repository's allowed_signers
+git -c gpg.ssh.allowedSignersFile=.github/allowed_signers tag -v v0.1.0
+git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-commit HEAD
+```
+
+*(Note: Windows binaries are not Authenticode-signed yet, so Windows SmartScreen may show an "unknown publisher" prompt; verify the archive with `gh attestation verify` before running. For optional extra signing of `SHA256SUMS.txt` with your YubiKey, `ssh-keygen -Y verify -f .github/allowed_signers -I 7059927+jokue@users.noreply.github.com -n file -s SHA256SUMS.txt.sig < SHA256SUMS.txt` is also supported.)*
+
+---
+
 ## Project Layout
 
 ```text
+.github/
+  allowed_signers         Trusted YubiKey public keys for commit/tag/checksum verification
+  workflows/
+    ci.yml                Continuous integration (Linux x64, Windows x64, avr-gcc firmware)
+    release.yml           Signed-tag release builds with SHA256SUMS & build provenance attestations
 assets/                   App screenshots (used in README)
 boards/
   spicboard.board         Classic SPiCboard wiring (ATmega32, 8 active-low LEDs, 2x CA 7-Seg)

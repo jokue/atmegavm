@@ -1,0 +1,190 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions: {}
+
+jobs:
+  verify-tag:
+    name: Verify YubiKey Tag & Commit Signature
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify annotated tag is signed by an allowed YubiKey on main
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          # Read trusted signing keys from origin/main (not from the tag tree itself)
+          git show origin/main:.github/allowed_signers > "${RUNNER_TEMP}/allowed_signers"
+
+          if [ "$(git cat-file -t "refs/tags/${TAG}")" != "tag" ]; then
+            echo "ERROR: Tag '${TAG}' must be an annotated, signed tag (use: git tag -s ${TAG})." >&2
+            exit 1
+          fi
+
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/main; then
+            echo "ERROR: Tagged commit ${GITHUB_SHA} is not reachable from origin/main." >&2
+            exit 1
+          fi
+
+          echo "Verifying tag signature for ${TAG}..."
+          git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="${RUNNER_TEMP}/allowed_signers" tag -v "${TAG}"
+
+          echo "Verifying commit signature for ${GITHUB_SHA}..."
+          git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="${RUNNER_TEMP}/allowed_signers" verify-commit "${GITHUB_SHA}"
+
+  build-windows:
+    name: Build & Attest Windows x64
+    needs: verify-tag
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure, Build & Test (MSVC + Win32 GUI)
+        shell: pwsh
+        run: |
+          cmake -B build -A x64 -DATMEGAVM_GUI_BACKEND=win32
+          cmake --build build --config Release --parallel
+          ctest --test-dir build -C Release --output-on-failure
+
+      - name: Package Windows release archive
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $stage = "dist/atmegavm-$env:TAG-windows-x64"
+          New-Item -ItemType Directory -Force "$stage/boards" | Out-Null
+          Copy-Item "build/Release/atmegavm.exe" "$stage/"
+          Copy-Item "boards/*.board" "$stage/boards/"
+          Copy-Item "README.md", "LICENSE" "$stage/"
+          Compress-Archive -Path "$stage" -DestinationPath "dist/atmegavm-$env:TAG-windows-x64.zip" -Force
+
+      - name: Generate build provenance attestation (Windows)
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/atmegavm-${{ github.ref_name }}-windows-x64.zip
+
+      - name: Upload Windows archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: dist/atmegavm-${{ github.ref_name }}-windows-x64.zip
+          if-no-files-found: error
+
+  build-linux:
+    name: Build & Attest Linux x64
+    needs: verify-tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install GTK3 development libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev pkg-config
+
+      - name: Build & Test (GTK3 GUI)
+        run: |
+          make -f Makefile.linux -j4 all
+          make -f Makefile.linux test
+
+      - name: Package Linux GTK3 & Headless archives
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          STAGE="dist/atmegavm-${TAG}-linux-x64"
+          mkdir -p "${STAGE}/boards"
+          cp build-linux/atmegavm "${STAGE}/"
+          cp boards/*.board "${STAGE}/boards/"
+          cp README.md LICENSE "${STAGE}/"
+          tar -C dist -czf "dist/atmegavm-${TAG}-linux-x64.tar.gz" "atmegavm-${TAG}-linux-x64"
+
+          make -f Makefile.linux clean
+          make -f Makefile.linux GUI=0 -j4 all
+          STAGE_HL="dist/atmegavm-${TAG}-linux-x64-headless"
+          mkdir -p "${STAGE_HL}/boards"
+          cp build-linux/atmegavm "${STAGE_HL}/"
+          cp boards/*.board "${STAGE_HL}/boards/"
+          cp README.md LICENSE "${STAGE_HL}/"
+          tar -C dist -czf "dist/atmegavm-${TAG}-linux-x64-headless.tar.gz" "atmegavm-${TAG}-linux-x64-headless"
+
+      - name: Generate build provenance attestation (Linux GTK3)
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/atmegavm-${{ github.ref_name }}-linux-x64.tar.gz
+
+      - name: Generate build provenance attestation (Linux headless)
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/atmegavm-${{ github.ref_name }}-linux-x64-headless.tar.gz
+
+      - name: Upload Linux archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x64
+          path: |
+            dist/atmegavm-${{ github.ref_name }}-linux-x64.tar.gz
+            dist/atmegavm-${{ github.ref_name }}-linux-x64-headless.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-files
+          LC_ALL=C sha256sum atmegavm-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Generate build provenance attestation (SHA256SUMS.txt)
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: release-files/SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release create "${TAG}" \
+            release-files/atmegavm-* \
+            release-files/SHA256SUMS.txt \
+            --title "atmegavm ${TAG}" \
+            --generate-notes
