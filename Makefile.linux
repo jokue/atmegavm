@@ -21,9 +21,15 @@ else
 endif
 
 CORE_SRCS := \
+	src/app_settings.cpp \
+	src/json_lite.cpp \
+	src/png_encode.cpp \
+	src/mcp_server.cpp \
 	src/signal_bus.cpp \
 	src/board_config.cpp \
 	src/firmware_loader.cpp \
+	src/stk500.cpp \
+	src/arduino_link.cpp \
 	src/comp.cpp \
 	src/vbus.cpp \
 	src/vflash.cpp \
@@ -35,6 +41,8 @@ CORE_SRCS := \
 	src/vextint.cpp \
 	src/vspi.cpp \
 	src/vtwi.cpp \
+	src/veeprom.cpp \
+	src/i2c_devices.cpp \
 	src/ssd1306.cpp \
 	src/vcd_writer.cpp \
 	src/vcpu.cpp \

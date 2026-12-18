@@ -22,6 +22,7 @@ void vusart::reset() {
     ucsrc_ = 0x06u;
     ubrrl_ = 0x00u;
     ubrrh_ = 0x00u;
+    tx_cycles_left_ = 0u;
 }
 
 void vusart::set_tx_callback(std::function<void(uint8_t)> cb) {
@@ -35,6 +36,19 @@ void vusart::push_rx_byte(uint8_t byte) {
         if ((ucsrb_ & 0x80u) && on_irq_change_) {
             on_irq_change_();
         }
+    }
+}
+
+void vusart::advance(uint64_t cycles) {
+    if (tx_cycles_left_ == 0u || cycles == 0u) return;
+    if (cycles >= tx_cycles_left_) {
+        tx_cycles_left_ = 0u;
+        ucsra_ |= 0x40u; // TXC set once the simulated shift-out finishes
+        if ((ucsrb_ & 0x40u) && on_irq_change_) {
+            on_irq_change_();
+        }
+    } else {
+        tx_cycles_left_ -= static_cast<uint32_t>(cycles);
     }
 }
 
@@ -54,7 +68,11 @@ void vusart::acknowledge_vector(int vec) {
 void vusart::out(int port, uint16_t val) {
     uint8_t v = static_cast<uint8_t>(val & 0xFFu);
     if (port == cfg_.udr) {
-        ucsra_ |= 0x60u; // TXC + UDRE
+        // Keep UDRE high for instant buffering, but defer TXC by a few cycles so Arduino's
+        // HardwareSerial sequence (`*_udr = c; *_ucsra = (*_ucsra & 3) | (1 << TXC0);`)
+        // only clears any stale TXC flag without hanging Serial.flush() forever.
+        ucsra_ |= 0x20u;
+        tx_cycles_left_ = 32u;
         if (tx_callback) {
             tx_callback(v);
         } else {
@@ -64,7 +82,7 @@ void vusart::out(int port, uint16_t val) {
             putchar(out_ch);
             fflush(stdout);
         }
-        if ((ucsrb_ & 0x40u) && on_irq_change_) on_irq_change_();
+        if (on_irq_change_) on_irq_change_();
     } else if (port == cfg_.ucsra) {
         // TXC (bit 6) is W1C; U2X (bit 1) and MPCM (bit 0) are writable; UDRE/RXC read-only
         uint8_t prev_txc = ucsra_ & 0x40u;

@@ -94,7 +94,35 @@ struct JsonVal {
         }
         return static_cast<int>(v->num);
     }
+
+    float get_float(const std::string &k, float def = 0.0f) const {
+        const JsonVal *v = get(k);
+        if (!v || v->type != Type::Number || !std::isfinite(v->num)) return def;
+        return static_cast<float>(v->num);
+    }
 };
+
+uint8_t parse_i2c_addr_val(const JsonVal *v, uint8_t def) {
+    if (!v) return def;
+    unsigned long parsed = 0;
+    if (v->type == JsonVal::Type::Number && std::isfinite(v->num) && v->num >= 0.0 && v->num <= 127.0) {
+        parsed = static_cast<unsigned long>(std::llround(v->num));
+    } else if (v->type == JsonVal::Type::String && !v->str.empty()) {
+        char *endp = nullptr;
+        parsed = std::strtoul(v->str.c_str(), &endp, 0);
+        if (!endp || *endp != '\0') return def;
+    } else {
+        return def;
+    }
+    if (parsed < 0x03ul || parsed > 0x77ul) return def;
+    return static_cast<uint8_t>(parsed);
+}
+
+uint8_t parse_i2c_addr(const JsonVal &obj, uint8_t def) {
+    const JsonVal *v = obj.get("addr");
+    if (!v) v = obj.get("address");
+    return parse_i2c_addr_val(v, def);
+}
 
 class JsonParser {
 public:
@@ -598,6 +626,81 @@ BoardConfig make_preset_coffee() {
     return cfg;
 }
 
+BoardConfig make_preset_arduino_uno() {
+    BoardConfig cfg;
+    cfg.name = "Arduino Uno";
+    cfg.description = "ATmega328P-compat @ 16 MHz: L (D13), 6x PWM LEDs (~), 2 btns (D2/D4), 2 potis (A0/A1)";
+    cfg.has_mcu = true;
+    cfg.mcu = McuModel::ATmega328PB;
+    cfg.skin = "arduino";
+
+    // Onboard LED L (D13 = PB5) + all 6 Uno hardware PWM pins (~)
+    cfg.leds = {
+        {"L D13", PinRef::gpio(PinRef::Kind::PB, 5), false, 0xFA, 0xCC, 0x15},
+        {"D11~",  PinRef::gpio(PinRef::Kind::PB, 3), false, 0xEF, 0x44, 0x44},
+        {"D10~",  PinRef::gpio(PinRef::Kind::PB, 2), false, 0x22, 0xC5, 0x5E},
+        {"D9~",   PinRef::gpio(PinRef::Kind::PB, 1), false, 0x3B, 0x82, 0xF6},
+        {"D6~",   PinRef::gpio(PinRef::Kind::PD, 6), false, 0xF9, 0x73, 0x16},
+        {"D5~",   PinRef::gpio(PinRef::Kind::PD, 5), false, 0x06, 0xB6, 0xD4},
+        {"D3~",   PinRef::gpio(PinRef::Kind::PD, 3), false, 0xA8, 0x55, 0xF7},
+    };
+    cfg.buttons = {
+        {"BTN D2", PinRef::gpio(PinRef::Kind::PD, 2), PullMode::Up, false, false, '1'},
+        {"SW D4",  PinRef::gpio(PinRef::Kind::PD, 4), PullMode::Up, true,  false, '2'},
+    };
+    cfg.analogs = {
+        {"A0", PinRef::gpio(PinRef::Kind::PC, 0), 50},
+        {"A1", PinRef::gpio(PinRef::Kind::PC, 1), 50},
+    };
+    return cfg;
+}
+
+BoardConfig make_preset_arduino_i2c_lab() {
+    BoardConfig cfg;
+    cfg.name = "Arduino I2C Lab";
+    cfg.description = "ATmega328P @ 16 MHz: 16x2 LCD (0x27), OLED (0x3C), BME280, BH1750, DS3231, AT24C32";
+    cfg.has_mcu = true;
+    cfg.mcu = McuModel::ATmega328PB;
+    cfg.has_oled = true;
+    cfg.oled_addr = 0x3Cu;
+    cfg.skin = "arduino";
+
+    cfg.leds = {
+        {"L D13", PinRef::gpio(PinRef::Kind::PB, 5), false, 0xFA, 0xCC, 0x15},
+        {"D9~",   PinRef::gpio(PinRef::Kind::PB, 1), false, 0x3B, 0x82, 0xF6},
+        {"D6~",   PinRef::gpio(PinRef::Kind::PD, 6), false, 0xF9, 0x73, 0x16},
+        {"D5~",   PinRef::gpio(PinRef::Kind::PD, 5), false, 0x06, 0xB6, 0xD4},
+        {"D3~",   PinRef::gpio(PinRef::Kind::PD, 3), false, 0xA8, 0x55, 0xF7},
+    };
+    cfg.lcds.push_back({"LCD", 0x27u, 16, 2, false});
+
+    I2cDeviceSpec bme;
+    bme.kind = I2cDeviceSpec::Kind::Bme280;
+    bme.label = "BME280";
+    bme.addr = 0x76u;
+    cfg.i2c_devices.push_back(bme);
+
+    I2cDeviceSpec bh;
+    bh.kind = I2cDeviceSpec::Kind::Bh1750;
+    bh.label = "BH1750";
+    bh.addr = 0x23u;
+    cfg.i2c_devices.push_back(bh);
+
+    I2cDeviceSpec rtc;
+    rtc.kind = I2cDeviceSpec::Kind::Ds3231;
+    rtc.label = "DS3231";
+    rtc.addr = 0x68u;
+    cfg.i2c_devices.push_back(rtc);
+
+    I2cDeviceSpec eep;
+    eep.kind = I2cDeviceSpec::Kind::At24c;
+    eep.label = "AT24C32";
+    eep.addr = 0x50u;
+    eep.size_bytes = 4096u;
+    cfg.i2c_devices.push_back(eep);
+    return cfg;
+}
+
 bool load_board_config_from_string(const std::string &json_text, BoardConfig &out, std::string &err) {
     JsonVal root;
     JsonParser parser(json_text);
@@ -613,7 +716,7 @@ bool load_board_config_from_string(const std::string &json_text, BoardConfig &ou
     cfg.name = root.get_str("name", "Custom Board");
     cfg.description = root.get_str("description", "");
     std::string mcu_s = to_lower(root.get_str("mcu", ""));
-    if (mcu_s == "atmega328pb" || mcu_s == "atmega328p" || mcu_s == "328pb") {
+    if (mcu_s == "atmega328pb" || mcu_s == "atmega328p" || mcu_s == "328pb" || mcu_s == "328p") {
         cfg.has_mcu = true;
         cfg.mcu = McuModel::ATmega328PB;
     } else if (mcu_s == "atmega32" || mcu_s == "m32") {
@@ -621,6 +724,7 @@ bool load_board_config_from_string(const std::string &json_text, BoardConfig &ou
         cfg.mcu = McuModel::ATmega32;
     }
     cfg.has_oled = root.get_bool("oled", false);
+    cfg.oled_addr = parse_i2c_addr_val(root.get("oled_addr"), 0x3Cu);
     cfg.oled_rotate_180 = root.get_bool("oled_rotate_180", false);
     cfg.has_shift_seg7 = root.get_bool("shift_seg7", false);
     cfg.skin = to_lower(root.get_str("skin", ""));
@@ -637,7 +741,8 @@ bool load_board_config_from_string(const std::string &json_text, BoardConfig &ou
         return false;
     }
     auto check_component_budget = [&](size_t add) -> bool {
-        size_t total = cfg.leds.size() + cfg.seg7s.size() + cfg.buttons.size() + cfg.analogs.size();
+        size_t total = cfg.leds.size() + cfg.seg7s.size() + cfg.buttons.size() +
+                       cfg.analogs.size() + cfg.lcds.size() + cfg.i2c_devices.size();
         if (add > kMaxComponents || total > kMaxComponents - add) {
             err = "Too many components in .board file (max " + std::to_string(kMaxComponents) + ")";
             return false;
@@ -779,6 +884,58 @@ bool load_board_config_from_string(const std::string &json_text, BoardConfig &ou
             }
             an.initial_pct = std::clamp(c.get_int("initial", 50), 0, 100);
             cfg.analogs.push_back(an);
+        } else if (type == "oled" || type == "ssd1306") {
+            if (!check_component_budget(1u)) return false;
+            cfg.has_oled = true;
+            cfg.oled_addr = parse_i2c_addr(c, cfg.oled_addr);
+            if (c.get("rotate_180") != nullptr) {
+                cfg.oled_rotate_180 = c.get_bool("rotate_180", false);
+            }
+        } else if (type == "lcd1602" || type == "lcd2004" || type == "lcd_i2c") {
+            if (!check_component_budget(1u)) return false;
+            I2cLcdSpec lcd;
+            lcd.label = c.get_str("label", "LCD");
+            lcd.addr = parse_i2c_addr(c, 0x27u);
+            const int def_cols = (type == "lcd2004") ? 20 : 16;
+            const int def_rows = (type == "lcd2004") ? 4 : 2;
+            lcd.cols = std::clamp(c.get_int("cols", def_cols), 8, 20);
+            lcd.rows = (c.get_int("rows", def_rows) >= 4) ? 4 : 2;
+            lcd.blue = c.get_bool("blue", to_lower(c.get_str("color", "")) == "blue");
+            cfg.lcds.push_back(lcd);
+        } else if (type == "bme280" || type == "bmp280") {
+            if (!check_component_budget(1u)) return false;
+            I2cDeviceSpec dev;
+            dev.kind = (type == "bmp280") ? I2cDeviceSpec::Kind::Bmp280 : I2cDeviceSpec::Kind::Bme280;
+            dev.label = c.get_str("label", type == "bmp280" ? "BMP280" : "BME280");
+            dev.addr = parse_i2c_addr(c, 0x76u);
+            dev.temp_c = std::clamp(c.get_float("temp_c", c.get_float("temp", 22.5f)), -40.0f, 85.0f);
+            dev.pressure_hpa = std::clamp(c.get_float("pressure_hpa", c.get_float("pressure", 1013.25f)), 300.0f, 1100.0f);
+            dev.humidity_pct = std::clamp(c.get_float("humidity_pct", c.get_float("humidity", 48.0f)), 0.0f, 100.0f);
+            cfg.i2c_devices.push_back(dev);
+        } else if (type == "bh1750") {
+            if (!check_component_budget(1u)) return false;
+            I2cDeviceSpec dev;
+            dev.kind = I2cDeviceSpec::Kind::Bh1750;
+            dev.label = c.get_str("label", "BH1750");
+            dev.addr = parse_i2c_addr(c, 0x23u);
+            dev.lux = std::clamp(c.get_float("lux", 450.0f), 0.0f, 54612.0f);
+            cfg.i2c_devices.push_back(dev);
+        } else if (type == "ds3231") {
+            if (!check_component_budget(1u)) return false;
+            I2cDeviceSpec dev;
+            dev.kind = I2cDeviceSpec::Kind::Ds3231;
+            dev.label = c.get_str("label", "DS3231");
+            dev.addr = parse_i2c_addr(c, 0x68u);
+            cfg.i2c_devices.push_back(dev);
+        } else if (type == "at24c" || type == "eeprom_i2c") {
+            if (!check_component_budget(1u)) return false;
+            I2cDeviceSpec dev;
+            dev.kind = I2cDeviceSpec::Kind::At24c;
+            dev.label = c.get_str("label", "AT24C");
+            dev.addr = parse_i2c_addr(c, 0x50u);
+            int sz = std::clamp(c.get_int("size", 4096), 256, 65536);
+            dev.size_bytes = static_cast<size_t>(sz);
+            cfg.i2c_devices.push_back(dev);
         } else {
             err = "Unknown component type '" + type + "' at index " + std::to_string(idx);
             return false;
@@ -823,6 +980,14 @@ bool load_board_preset_or_file(const std::string &spec, BoardConfig &out, std::s
     }
     if (low == "gpio" || low == "gpio_auto" || low == "auto" || low == "bare") {
         out = make_preset_gpio_auto();
+        return true;
+    }
+    if (low == "uno" || low == "arduino" || low == "arduino_uno" || low == "arduino-uno") {
+        out = make_preset_arduino_uno();
+        return true;
+    }
+    if (low == "uno_i2c" || low == "uno-i2c" || low == "arduino_i2c" || low == "i2c" || low == "i2c_lab") {
+        out = make_preset_arduino_i2c_lab();
         return true;
     }
     return load_board_config_from_file(spec, out, err);

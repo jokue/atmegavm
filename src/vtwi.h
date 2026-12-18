@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <string>
 #include <vector>
 
 #include "comp.h"
@@ -33,7 +34,9 @@ public:
 
     void reset();
     void attach_device(I2cDevice *dev);
+    void detach_device(I2cDevice *dev);
     void clear_devices();
+    void set_trace_callback(std::function<void(const std::string &)> cb);
 
     int pending_vector() const;
     void acknowledge_vector(int vec);
@@ -62,4 +65,12 @@ private:
     bool bus_busy_ = false;
     bool expect_sla_ = false;
     bool is_read_ = false;
+
+    std::function<void(const std::string &)> trace_cb_;
+    std::string trace_line_;
+    size_t trace_bytes_ = 0;
+
+    void trace_append(const char *s);
+    void trace_hex(uint8_t v, const char *suffix = "");
+    void trace_flush();
 };

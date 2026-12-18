@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -76,19 +77,42 @@ struct AnalogSpec {
     int    initial_pct = 50; // 0..100%
 };
 
+struct I2cLcdSpec {
+    std::string label = "LCD";
+    uint8_t addr = 0x27u;
+    int cols = 16;
+    int rows = 2;
+    bool blue = false;
+};
+
+struct I2cDeviceSpec {
+    enum class Kind : uint8_t { Bme280 = 0, Bmp280, Bh1750, Ds3231, At24c };
+    Kind kind = Kind::Bme280;
+    std::string label;
+    uint8_t addr = 0x76u;
+    float temp_c = 22.5f;
+    float pressure_hpa = 1013.25f;
+    float humidity_pct = 48.0f;
+    float lux = 450.0f;
+    size_t size_bytes = 4096u;
+};
+
 struct BoardConfig {
     std::string name;
     std::string description;
     bool has_mcu = false;
     McuModel mcu = McuModel::ATmega32;
     bool has_oled = false;
+    uint8_t oled_addr = 0x3Cu;
     bool oled_rotate_180 = false;
     bool has_shift_seg7 = false; // SPiCboard v3: 2x CA 7-seg on 74HC595 via SPI0 + PB2
-    std::string skin;            // "", "ampel", "coffee"
-    std::vector<LedSpec>    leds;
-    std::vector<ButtonSpec> buttons;
-    std::vector<Seg7Spec>   seg7s;
-    std::vector<AnalogSpec> analogs;
+    std::string skin;            // "", "ampel", "coffee", "arduino"
+    std::vector<LedSpec>       leds;
+    std::vector<ButtonSpec>    buttons;
+    std::vector<Seg7Spec>      seg7s;
+    std::vector<AnalogSpec>    analogs;
+    std::vector<I2cLcdSpec>    lcds;
+    std::vector<I2cDeviceSpec> i2c_devices;
 };
 
 // Built-in virtual board presets
@@ -98,6 +122,8 @@ BoardConfig make_preset_gpio_auto();
 BoardConfig make_preset_spicboard_v3();
 BoardConfig make_preset_ampel();
 BoardConfig make_preset_coffee();
+BoardConfig make_preset_arduino_uno();
+BoardConfig make_preset_arduino_i2c_lab();
 
 // Load a JSON .board configuration from text or file (supports // line comments)
 bool load_board_config_from_string(const std::string &json_text, BoardConfig &out, std::string &err);

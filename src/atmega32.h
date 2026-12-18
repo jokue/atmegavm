@@ -22,6 +22,7 @@
 #include "vextint.h"
 #include "vspi.h"
 #include "vtwi.h"
+#include "veeprom.h"
 #include "ssd1306.h"
 #include "vcd_writer.h"
 #include "firmware_loader.h"
@@ -91,6 +92,10 @@ public:
     vextint *extint() { return mextint; }
     vspi *spi() { return mvspi; }
     vtwi *twi() { return mvtwi; }
+    veeprom *eeprom() { return mveeprom; }
+    void attach_i2c_device(I2cDevice *dev);
+    void detach_i2c_device(I2cDevice *dev);
+    void set_i2c_trace_callback(std::function<void(const std::string &)> cb);
     ShiftReg595 &shift595() { return mshift595_; }
     const ShiftReg595 &shift595() const { return mshift595_; }
     Ssd1306Display &oled() { return moled_; }
@@ -101,6 +106,7 @@ private:
     void bind_connected_pins();
     void setup_port_callbacks();
     void advance_timers(uint64_t cycles);
+    void sync_timer_outputs();
     bool has_running_timers() const;
     uint64_t cycles_until_next_timer_irq() const;
     bool dispatch_pending_interrupt();
@@ -113,6 +119,7 @@ private:
     bool pins_connected_ = false;
     bool initialized_ = false;
     std::function<void(uint8_t)> tx_callback_;
+    std::function<void(const std::string &)> i2c_trace_cb_;
     uint8_t adc_noise_lsb_ = 0;
 
     vbus *mvbus = nullptr;
@@ -132,6 +139,7 @@ private:
     vextint *mextint = nullptr;
     vspi *mvspi = nullptr;
     vtwi *mvtwi = nullptr;
+    veeprom *mveeprom = nullptr;
     std::vector<std::unique_ptr<vtimer>> mtimers_;
 
     ShiftReg595 mshift595_{};

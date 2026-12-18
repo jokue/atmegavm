@@ -25,6 +25,8 @@ public:
     void reset();
     void set_tx_callback(std::function<void(uint8_t)> cb);
     void push_rx_byte(uint8_t byte);
+    void advance(uint64_t cycles);
+    bool has_pending_tx() const { return tx_cycles_left_ != 0u; }
 
     int pending_vector() const;
     void acknowledge_vector(int vec);
@@ -48,4 +50,5 @@ private:
     uint8_t ucsrc_ = 0x06u; // 8N1
     uint8_t ubrrl_ = 0x00u;
     uint8_t ubrrh_ = 0x00u;
+    uint32_t tx_cycles_left_ = 0u;
 };

@@ -1,0 +1,23 @@
+{
+  // Arduino Uno R3 compatible layout (ATmega328P-compat @ 16 MHz)
+  // Onboard L LED (D13), all 6 hardware PWM pins (~), 2 buttons with pull-up (D2/D4), 2 analog potis (A0/A1)
+  "name": "Arduino Uno",
+  "description": "ATmega328P-compat @ 16 MHz: L (D13), 6x PWM LEDs (~), 2 btns (D2/D4), 2 potis (A0/A1)",
+  "mcu": "atmega328p",
+  "skin": "arduino",
+  "components": [
+    { "type": "led", "label": "L D13", "pin": "PB5", "active": "high", "color": "#facc15" },
+    { "type": "led", "label": "D11~",  "pin": "PB3", "active": "high", "color": "#ef4444" },
+    { "type": "led", "label": "D10~",  "pin": "PB2", "active": "high", "color": "#22c55e" },
+    { "type": "led", "label": "D9~",   "pin": "PB1", "active": "high", "color": "#3b82f6" },
+    { "type": "led", "label": "D6~",   "pin": "PD6", "active": "high", "color": "#f97316" },
+    { "type": "led", "label": "D5~",   "pin": "PD5", "active": "high", "color": "#06b6d4" },
+    { "type": "led", "label": "D3~",   "pin": "PD3", "active": "high", "color": "#a855f7" },
+
+    { "type": "button", "label": "BTN D2", "pin": "PD2", "pull": "up", "mode": "momentary", "key": "1" },
+    { "type": "switch", "label": "SW D4",  "pin": "PD4", "pull": "up", "mode": "toggle",    "key": "2" },
+
+    { "type": "poti", "label": "A0", "pin": "PC0", "initial": 50 },
+    { "type": "poti", "label": "A1", "pin": "PC1", "initial": 50 }
+  ]
+}

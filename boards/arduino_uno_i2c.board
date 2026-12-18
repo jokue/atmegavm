@@ -1,0 +1,22 @@
+{
+  // Arduino Uno I2C Lab (ATmega328P-compat @ 16 MHz)
+  // Onboard L LED (D13), 4 PWM LEDs (~), PCF8574 16x2 LCD, SSD1306 OLED, BME280, BH1750, DS3231, AT24C32
+  "name": "Arduino I2C Lab",
+  "description": "ATmega328P @ 16 MHz: 16x2 LCD (0x27), OLED (0x3C), BME280, BH1750, DS3231, AT24C32",
+  "mcu": "atmega328p",
+  "skin": "arduino",
+  "components": [
+    { "type": "led", "label": "L D13", "pin": "PB5", "active": "high", "color": "#facc15" },
+    { "type": "led", "label": "D9~",   "pin": "PB1", "active": "high", "color": "#3b82f6" },
+    { "type": "led", "label": "D6~",   "pin": "PD6", "active": "high", "color": "#f97316" },
+    { "type": "led", "label": "D5~",   "pin": "PD5", "active": "high", "color": "#06b6d4" },
+    { "type": "led", "label": "D3~",   "pin": "PD3", "active": "high", "color": "#a855f7" },
+
+    { "type": "lcd1602", "label": "LCD",    "addr": "0x27", "blue": false },
+    { "type": "oled",    "label": "OLED",   "addr": "0x3C" },
+    { "type": "bme280",  "label": "BME280", "addr": "0x76", "temp_c": 22.5, "pressure_hpa": 1013.25, "humidity_pct": 48.0 },
+    { "type": "bh1750",  "label": "BH1750", "addr": "0x23", "lux": 450 },
+    { "type": "ds3231",  "label": "DS3231", "addr": "0x68" },
+    { "type": "at24c",   "label": "AT24C32","addr": "0x50", "size": 4096 }
+  ]
+}

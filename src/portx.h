@@ -21,7 +21,7 @@ public:
         on_pin_change_ = std::move(cb);
         last_pin_val_ = pin_value();
         last_ddr_val_ = ddrx_val;
-        last_port_val_ = port_val;
+        last_port_val_ = effective_port();
     }
 
     void in(int port, uint16_t *val) override;
@@ -33,23 +33,33 @@ public:
 
     void set_bit(int bit_num, uint8_t value);
     void set_ext_signal(int bit_num, atmegavm::PinLevel level);
+    // Hardware peripheral alternate-function output override (e.g. Timer OCnA/OCnB PWM).
+    // Overrides pin output when DDR bit is 1 without modifying the PORTx register latch.
+    void set_alt_output(int bit_num, bool enable, bool level);
 
     uint8_t ddr_value() const { return ddrx_val; }
     uint8_t port_value() const { return port_val; }
+    uint8_t effective_port() const {
+        return static_cast<uint8_t>((port_val & static_cast<uint8_t>(~alt_out_mask_)) |
+                                    (alt_out_val_ & alt_out_mask_));
+    }
     uint8_t driven_high_mask() const {
+        uint8_t eff = effective_port();
         uint8_t in_m = static_cast<uint8_t>(~ddrx_val);
-        return static_cast<uint8_t>((ddrx_val & port_val) | (in_m & ext_strong_mask_ & ext_pin_val));
+        return static_cast<uint8_t>((ddrx_val & eff) | (in_m & ext_strong_mask_ & ext_pin_val));
     }
     uint8_t driven_low_mask() const {
+        uint8_t eff = effective_port();
         uint8_t in_m = static_cast<uint8_t>(~ddrx_val);
-        return static_cast<uint8_t>((ddrx_val & static_cast<uint8_t>(~port_val)) |
+        return static_cast<uint8_t>((ddrx_val & static_cast<uint8_t>(~eff)) |
                                     (in_m & ext_strong_mask_ & static_cast<uint8_t>(~ext_pin_val)));
     }
     uint8_t pin_value() const {
+        uint8_t eff = effective_port();
         uint8_t input_mask  = static_cast<uint8_t>(~ddrx_val);
         uint8_t ext_bits    = ext_pin_val & ext_driven_mask;
         uint8_t pullup_bits = port_val & static_cast<uint8_t>(~ext_driven_mask);
-        return static_cast<uint8_t>((port_val & ddrx_val) | ((ext_bits | pullup_bits) & input_mask));
+        return static_cast<uint8_t>((eff & ddrx_val) | ((ext_bits | pullup_bits) & input_mask));
     }
 
     enum PORT_ADDRS {
@@ -83,6 +93,8 @@ public:
 private:
     uint8_t port_val = 0x00;
     uint8_t ddrx_val = 0x00;
+    uint8_t alt_out_mask_ = 0x00;
+    uint8_t alt_out_val_ = 0x00;
     uint8_t ext_pin_val = 0x00;
     uint8_t ext_driven_mask = 0x00;
     uint8_t ext_strong_mask_ = 0x00;

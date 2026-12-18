@@ -1,5 +1,7 @@
 #include "vtwi.h"
 
+#include <cstdio>
+
 namespace {
 constexpr uint8_t kTwInt = 0x80u;
 constexpr uint8_t kTwEa  = 0x40u;
@@ -7,6 +9,7 @@ constexpr uint8_t kTwSta = 0x20u;
 constexpr uint8_t kTwSto = 0x10u;
 constexpr uint8_t kTwEn  = 0x04u;
 constexpr uint8_t kTwIe  = 0x01u;
+constexpr size_t kMaxTraceBytesPerTxn = 48u;
 } // namespace
 
 vtwi::vtwi(const Config &cfg, vbus *vbus, std::function<void()> on_irq_change)
@@ -14,6 +17,33 @@ vtwi::vtwi(const Config &cfg, vbus *vbus, std::function<void()> on_irq_change)
     out_fun = [this](int p, uint16_t v) { this->out(p, v); };
     in_fun  = [this](int p, uint16_t *v) { this->in(p, v); };
     register_ports({cfg_.twbr, cfg_.twsr, cfg_.twar, cfg_.twdr, cfg_.twcr, cfg_.twamr});
+}
+
+void vtwi::set_trace_callback(std::function<void(const std::string &)> cb) {
+    trace_cb_ = std::move(cb);
+    trace_line_.clear();
+    trace_bytes_ = 0;
+}
+
+void vtwi::trace_append(const char *s) {
+    if (!trace_cb_ || !s || trace_line_.size() >= 256u) return;
+    if (!trace_line_.empty() && trace_line_.back() != ' ') trace_line_.push_back(' ');
+    trace_line_ += s;
+}
+
+void vtwi::trace_hex(uint8_t v, const char *suffix) {
+    if (!trace_cb_) return;
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%02X%s", static_cast<unsigned>(v), suffix ? suffix : "");
+    trace_append(buf);
+}
+
+void vtwi::trace_flush() {
+    if (trace_cb_ && !trace_line_.empty()) {
+        trace_cb_(trace_line_);
+    }
+    trace_line_.clear();
+    trace_bytes_ = 0;
 }
 
 void vtwi::reset() {
@@ -31,6 +61,8 @@ void vtwi::reset() {
     bus_busy_ = false;
     expect_sla_ = false;
     is_read_ = false;
+    trace_line_.clear();
+    trace_bytes_ = 0;
 }
 
 void vtwi::attach_device(I2cDevice *dev) {
@@ -39,6 +71,18 @@ void vtwi::attach_device(I2cDevice *dev) {
         if (d == dev) return;
     }
     devices_.push_back(dev);
+}
+
+void vtwi::detach_device(I2cDevice *dev) {
+    if (!dev) return;
+    if (active_dev_ == dev) {
+        active_dev_->i2c_stop();
+        active_dev_ = nullptr;
+    }
+    for (auto it = devices_.begin(); it != devices_.end(); ) {
+        if (*it == dev) it = devices_.erase(it);
+        else ++it;
+    }
 }
 
 void vtwi::clear_devices() {
@@ -82,6 +126,10 @@ void vtwi::out(int port, uint16_t val) {
             active_dev_->i2c_stop();
             active_dev_ = nullptr;
         }
+        if (bus_busy_) {
+            trace_append("P");
+            trace_flush();
+        }
         bus_busy_ = false;
         expect_sla_ = false;
         is_read_ = false;
@@ -93,11 +141,13 @@ void vtwi::out(int port, uint16_t val) {
     }
 
     if (v & kTwSta) {
-        if (active_dev_) {
-            active_dev_->i2c_stop();
-            active_dev_ = nullptr;
-        }
-        status_ = bus_busy_ ? 0x10u : 0x08u; // REPEATED START vs START
+        // On REPEATED START (bus_busy_ == true), do NOT call i2c_stop() on the current
+        // device yet so sensors/EEPROMs keep their register pointer across SLA+W -> Sr -> SLA+R.
+        // If SLA addresses a different device (or NACKs), the previous device is stopped then.
+        const bool repeated = bus_busy_;
+        status_ = repeated ? 0x10u : 0x08u; // REPEATED START vs START
+        trace_append(repeated ? "Sr" : "S");
+        if (!repeated) trace_bytes_ = 0;
         bus_busy_ = true;
         expect_sla_ = true;
         is_read_ = false;
@@ -107,15 +157,21 @@ void vtwi::out(int port, uint16_t val) {
             uint8_t addr = static_cast<uint8_t>(twdr_ >> 1u);
             is_read_ = (twdr_ & 0x01u) != 0u;
             expect_sla_ = false;
-            active_dev_ = nullptr;
-            bool ack = false;
+            I2cDevice *prev_dev = active_dev_;
+            I2cDevice *next_dev = nullptr;
             for (I2cDevice *d : devices_) {
                 if (d->address_7bit() == addr) {
-                    active_dev_ = d;
-                    ack = d->i2c_begin(is_read_);
+                    next_dev = d;
                     break;
                 }
             }
+            if (prev_dev && prev_dev != next_dev) {
+                prev_dev->i2c_stop();
+            }
+            active_dev_ = next_dev;
+            bool ack = active_dev_ ? active_dev_->i2c_begin(is_read_) : false;
+            if (!ack) active_dev_ = nullptr;
+            trace_hex(addr, is_read_ ? (ack ? "+R" : "+R!") : (ack ? "+W" : "+W!"));
             if (is_read_) {
                 status_ = ack ? 0x40u : 0x48u;
             } else {
@@ -124,11 +180,27 @@ void vtwi::out(int port, uint16_t val) {
             twcr_ |= kTwInt;
         } else if (!is_read_) {
             bool ack = active_dev_ ? active_dev_->i2c_write(twdr_) : false;
+            if (trace_cb_) {
+                if (trace_bytes_ < kMaxTraceBytesPerTxn) {
+                    trace_hex(twdr_, ack ? "" : "!");
+                } else if (trace_bytes_ == kMaxTraceBytesPerTxn) {
+                    trace_append("...");
+                }
+                ++trace_bytes_;
+            }
             status_ = ack ? 0x28u : 0x30u;
             twcr_ |= kTwInt;
         } else {
             bool ack = (twcr_ & kTwEa) != 0u;
             twdr_ = active_dev_ ? active_dev_->i2c_read(ack) : 0xFFu;
+            if (trace_cb_) {
+                if (trace_bytes_ < kMaxTraceBytesPerTxn) {
+                    trace_hex(twdr_, ack ? "" : "!");
+                } else if (trace_bytes_ == kMaxTraceBytesPerTxn) {
+                    trace_append("...");
+                }
+                ++trace_bytes_;
+            }
             status_ = ack ? 0x50u : 0x58u;
             twcr_ |= kTwInt;
         }

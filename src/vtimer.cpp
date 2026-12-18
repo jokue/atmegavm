@@ -28,6 +28,8 @@ void vtimer::reset() {
     timsk_ = 0;
     tifr_ = 0;
     prescale_accum_ = 0;
+    oc_a_toggle_ = false;
+    oc_b_toggle_ = false;
 }
 
 uint16_t vtimer::active_prescaler() const {
@@ -49,6 +51,60 @@ uint8_t vtimer::wgm_mode() const {
         return static_cast<uint8_t>((tccra_ & 0x03u) | ((tccrb_ >> 1u) & 0x0Cu));
     }
     return static_cast<uint8_t>((tccra_ & 0x03u) | ((tccrb_ >> 1u) & 0x04u));
+}
+
+uint8_t vtimer::com_mode(bool is_b) const {
+    if (cfg_.is_legacy_m32_8bit) {
+        return is_b ? 0u : static_cast<uint8_t>((tccra_ >> 4u) & 0x03u);
+    }
+    return is_b ? static_cast<uint8_t>((tccra_ >> 4u) & 0x03u)
+                : static_cast<uint8_t>((tccra_ >> 6u) & 0x03u);
+}
+
+vtimer::OcOutput vtimer::compute_oc(bool is_b) const {
+    const uint8_t com = com_mode(is_b);
+    if (com == 0u) {
+        return OcOutput{};
+    }
+    const uint8_t m = wgm_mode();
+    bool is_fast_pwm = false;
+    bool is_phase_pwm = false;
+    if (cfg_.is_legacy_m32_8bit) {
+        is_phase_pwm = (m == 1u);
+        is_fast_pwm = (m == 3u);
+    } else if (!cfg_.is_16bit) {
+        is_phase_pwm = (m == 1u || m == 5u);
+        is_fast_pwm = (m == 3u || m == 7u);
+    } else {
+        is_phase_pwm = (m == 1u || m == 2u || m == 3u || m == 8u || m == 9u || m == 10u || m == 11u);
+        is_fast_pwm = (m == 5u || m == 6u || m == 7u || m == 14u || m == 15u);
+    }
+
+    const uint32_t top = current_top();
+    const uint32_t ocr = is_b ? ocrb_ : ocra_;
+    if ((is_fast_pwm || is_phase_pwm) && (com == 2u || com == 3u)) {
+        float duty = 0.0f;
+        if (is_fast_pwm) {
+            duty = (top == 0u) ? 1.0f
+                               : static_cast<float>(std::min<uint32_t>(ocr + 1u, top + 1u)) /
+                                     static_cast<float>(top + 1u);
+        } else {
+            duty = (top == 0u) ? 0.0f
+                               : static_cast<float>(std::min<uint32_t>(ocr, top)) /
+                                     static_cast<float>(top);
+        }
+        if (com == 3u) duty = 1.0f - duty;
+        const bool non_inv_hi = is_fast_pwm ? (tcnt_ <= ocr) : (tcnt_ < ocr);
+        const bool level = (com == 3u) ? !non_inv_hi : non_inv_hi;
+        return OcOutput{true, level, true, std::clamp(duty, 0.0f, 1.0f)};
+    }
+    if (com == 1u) {
+        const bool level = is_b ? oc_b_toggle_ : oc_a_toggle_;
+        const bool running = is_running();
+        return OcOutput{true, level, running, running ? 0.5f : (level ? 1.0f : 0.0f)};
+    }
+    const bool level = (com == 3u);
+    return OcOutput{true, level, false, level ? 1.0f : 0.0f};
 }
 
 uint32_t vtimer::current_top() const {
@@ -117,12 +173,16 @@ void vtimer::advance(uint64_t cycles) {
     uint8_t mode = wgm_mode();
     bool is_ctc = cfg_.is_16bit ? (mode == 4u || mode == 12u) : (mode == 2u);
 
-    auto check_cross = [&](uint32_t target, uint8_t flag_bit) {
+    auto check_cross = [&](uint32_t target, uint8_t flag_bit, bool is_b) {
         if (target > top) return;
         if (cur <= top) {
             uint64_t dist = ticks_until_match(cur, target, top);
             if (ticks >= dist) {
                 tifr_ |= static_cast<uint8_t>(1u << flag_bit);
+                if (com_mode(is_b) == 1u) {
+                    if (is_b) oc_b_toggle_ = !oc_b_toggle_;
+                    else oc_a_toggle_ = !oc_a_toggle_;
+                }
             }
         }
     };
@@ -153,9 +213,9 @@ void vtimer::advance(uint64_t cycles) {
     }
 
     // Compare A & B matches occur when counter reaches OCRnA / OCRnB
-    check_cross(ocra_, cfg_.ocfa_bit);
+    check_cross(ocra_, cfg_.ocfa_bit, false);
     if (cfg_.vec_compb >= 0) {
-        check_cross(ocrb_, cfg_.ocfb_bit);
+        check_cross(ocrb_, cfg_.ocfb_bit, true);
     }
 
     uint32_t period = top + 1u;
@@ -245,8 +305,9 @@ void vtimer::out(int port, uint16_t val) {
     uint8_t v = static_cast<uint8_t>(val & 0xFFu);
     bool changed = false;
     if (port == cfg_.tccra) {
+        uint8_t old = tccra_;
         tccra_ = v;
-        if (cfg_.is_legacy_m32_8bit) changed = true;
+        if (cfg_.is_legacy_m32_8bit || (v & 0xF3u) != (old & 0xF3u)) changed = true;
     } else if (port == cfg_.tccrb) {
         uint16_t old_ps = active_prescaler();
         tccrb_ = v;

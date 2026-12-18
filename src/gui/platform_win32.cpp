@@ -28,7 +28,11 @@ struct Win32GuiState {
 
 int translate_vk(WPARAM vk) {
     if (vk == VK_SPACE) return ' ';
+    if (vk == VK_BACK) return UiEvent::kKeyBackspace;
+    if (vk == VK_RETURN) return UiEvent::kKeyEnter;
+    if (vk == VK_OEM_COMMA) return ',';
     if (vk >= '0' && vk <= '9') return static_cast<int>(vk);
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) return '0' + static_cast<int>(vk - VK_NUMPAD0);
     if (vk >= 'A' && vk <= 'Z') return static_cast<int>(vk);
     return 0;
 }
@@ -153,13 +157,18 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_KEYDOWN:
-            if (st && st->cb && st->cb->on_event && ((lp & 0x40000000L) == 0)) {
-                if (wp == VK_ESCAPE) {
+            if (st && st->cb && st->cb->on_event) {
+                const bool is_repeat = (lp & 0x40000000L) != 0;
+                if (wp == VK_ESCAPE && !is_repeat) {
+                    if (st->cb->on_escape && st->cb->on_escape()) {
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                        return 0;
+                    }
                     DestroyWindow(hwnd);
                     return 0;
                 }
                 int key = translate_vk(wp);
-                if (key > 0 && key < 128) {
+                if (key > 0 && key < 128 && (!is_repeat || key == UiEvent::kKeyBackspace)) {
                     st->key_down[key] = true;
                     UiEvent ev{};
                     ev.type = UiEvent::Type::KeyDown;

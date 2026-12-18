@@ -36,20 +36,41 @@ void portx::reset() {
     suppress_notify_ = true;
     ddrx_val = 0x00;
     port_val = 0x00;
+    alt_out_mask_ = 0x00;
+    alt_out_val_ = 0x00;
     drive_pins();
     last_pin_val_ = pin_value();
     last_ddr_val_ = ddrx_val;
-    last_port_val_ = port_val;
+    last_port_val_ = effective_port();
     suppress_notify_ = false;
+}
+
+void portx::set_alt_output(int bit_num, bool enable, bool level) {
+    if (bit_num < 0 || bit_num >= 8) {
+        return;
+    }
+    const uint8_t mask = static_cast<uint8_t>(1u << bit_num);
+    const uint8_t new_mask = enable ? static_cast<uint8_t>(alt_out_mask_ | mask)
+                                    : static_cast<uint8_t>(alt_out_mask_ & ~mask);
+    const uint8_t new_val = (enable && level) ? static_cast<uint8_t>(alt_out_val_ | mask)
+                                              : static_cast<uint8_t>(alt_out_val_ & ~mask);
+    if (new_mask == alt_out_mask_ && new_val == alt_out_val_) {
+        return;
+    }
+    alt_out_mask_ = new_mask;
+    alt_out_val_ = new_val;
+    drive_pins();
+    notify_if_changed();
 }
 
 void portx::notify_if_changed() {
     uint8_t cur = pin_value();
-    if (cur != last_pin_val_ || ddrx_val != last_ddr_val_ || port_val != last_port_val_) {
+    uint8_t eff = effective_port();
+    if (cur != last_pin_val_ || ddrx_val != last_ddr_val_ || eff != last_port_val_) {
         uint8_t prev = last_pin_val_;
         last_pin_val_ = cur;
         last_ddr_val_ = ddrx_val;
-        last_port_val_ = port_val;
+        last_port_val_ = eff;
         if (!suppress_notify_ && on_pin_change_) {
             on_pin_change_(prev, cur);
         }
@@ -85,10 +106,7 @@ void portx::in(int port, uint16_t *val) {
     if (port == DDRx) {
         *val = ddrx_val;
     } else if (port == PINx) {
-        uint8_t input_mask  = static_cast<uint8_t>(~ddrx_val);
-        uint8_t ext_bits    = ext_pin_val & ext_driven_mask;
-        uint8_t pullup_bits = port_val & static_cast<uint8_t>(~ext_driven_mask);
-        *val = static_cast<uint16_t>((port_val & ddrx_val) | ((ext_bits | pullup_bits) & input_mask));
+        *val = pin_value();
     } else if (port == PORTx) {
         *val = port_val;
     }
@@ -100,16 +118,18 @@ void portx::load_info(int, uint16_t **) {}
 void portx::store_info(int, uint16_t **) {}
 
 void portx::drive_pins() {
+    const uint8_t eff = effective_port();
     for (int i = 0; i < 8; ++i) {
         if (pins_[i] == nullptr) {
             continue;
         }
         bool ddxn   = (ddrx_val & (1u << i)) != 0u;
+        bool outxn  = (eff & (1u << i)) != 0u;
         bool portxn = (port_val & (1u << i)) != 0u;
 
         if (ddxn) {
             pins_[i]->drive(signal_owner_,
-                            portxn ? atmegavm::PinLevel::strong_high() : atmegavm::PinLevel::strong_low());
+                            outxn ? atmegavm::PinLevel::strong_high() : atmegavm::PinLevel::strong_low());
         } else if (portxn) {
             pins_[i]->drive(signal_owner_, atmegavm::PinLevel::weak_high());
         } else {

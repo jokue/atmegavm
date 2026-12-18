@@ -23,8 +23,9 @@ void atmega32::teardown() {
     // teardown() must still free every already-allocated member (delete nullptr is a no-op).
     delete mvjit;   mvjit = nullptr;
     delete mvcpu;   mvcpu = nullptr;
-    delete mvtwi;   mvtwi = nullptr;
-    delete mvspi;   mvspi = nullptr;
+    delete mveeprom; mveeprom = nullptr;
+    delete mvtwi;    mvtwi = nullptr;
+    delete mvspi;    mvspi = nullptr;
     mtimers_.clear();
     delete mextint; mextint = nullptr;
     delete mvadc;   mvadc = nullptr;
@@ -161,6 +162,10 @@ void atmega32::init() {
     auto irq_notify = [this]() {
         if (mvcpu) mvcpu->request_jit_break();
     };
+    auto timer_notify = [this]() {
+        sync_timer_outputs();
+        if (mvcpu) mvcpu->request_jit_break();
+    };
 
     mvbus   = new vbus();
     mvflash = new vflash(-1, mvbus, 0x0000, 0x3FFF);
@@ -210,7 +215,8 @@ void atmega32::init() {
         t0.tov_bit = 0;  t0.ocfa_bit = 1;
         t0.vec_compa = 10;
         t0.vec_ovf = 11;
-        mtimers_.push_back(std::make_unique<vtimer>(t0, mvbus, irq_notify));
+        t0.oc_a_port = 1; t0.oc_a_bit = 3; // OC0 = PB3
+        mtimers_.push_back(std::make_unique<vtimer>(t0, mvbus, timer_notify));
 
         vextint::Config ecfg{};
         ecfg.is_328pb = false;
@@ -222,6 +228,20 @@ void atmega32::init() {
         ecfg.vec_int0 = 1;
         ecfg.vec_int1 = 2;
         mextint = new vextint(ecfg, mvbus, irq_notify);
+
+        // Internal EEPROM (1024 B, I/O 0x1C..0x1F)
+        veeprom::Config eecfg{};
+        eecfg.eecr = 0x1C; eecfg.eedr = 0x1D; eecfg.eearl = 0x1E; eecfg.eearh = 0x1F;
+        eecfg.size = 1024u;
+        mveeprom = new veeprom(eecfg, mvbus);
+
+        // TWI (I/O 0x00..0x03, TWCR=0x36, vector 19)
+        vtwi::Config wcfg{};
+        wcfg.twbr = 0x00; wcfg.twsr = 0x01; wcfg.twar = 0x02;
+        wcfg.twdr = 0x03; wcfg.twcr = 0x36; wcfg.twamr = -1;
+        wcfg.vec_twi = 19;
+        mvtwi = new vtwi(wcfg, mvbus, irq_notify);
+        mvtwi->attach_device(&moled_);
     } else {
         mvsram = new vsram(-1, mvbus, 0x4000, 0x48FF);
 
@@ -264,7 +284,9 @@ void atmega32::init() {
         t0.tccra = 0x24; t0.tccrb = 0x25; t0.tcnt_l = 0x26; t0.ocra_l = 0x27; t0.ocrb_l = 0x28;
         t0.timsk = 0x4E; t0.tifr = 0x15;
         t0.vec_compa = 14; t0.vec_compb = 15; t0.vec_ovf = 16;
-        mtimers_.push_back(std::make_unique<vtimer>(t0, mvbus, irq_notify));
+        t0.oc_a_port = 3; t0.oc_a_bit = 6; // OC0A = PD6 (Arduino D6~)
+        t0.oc_b_port = 3; t0.oc_b_bit = 5; // OC0B = PD5 (Arduino D5~)
+        mtimers_.push_back(std::make_unique<vtimer>(t0, mvbus, timer_notify));
 
         // Timer2 (8-bit async prescalers, data 0xB0..0xB4, TIMSK2=0x70, TIFR2=0x37)
         vtimer::Config t2{};
@@ -273,10 +295,13 @@ void atmega32::init() {
         t2.timsk = 0x50; t2.tifr = 0x17;
         t2.prescalers = {0, 1, 8, 32, 64, 128, 256, 1024};
         t2.vec_compa = 7; t2.vec_compb = 8; t2.vec_ovf = 9;
-        mtimers_.push_back(std::make_unique<vtimer>(t2, mvbus, irq_notify));
+        t2.oc_a_port = 1; t2.oc_a_bit = 3; // OC2A = PB3 (Arduino D11~)
+        t2.oc_b_port = 3; t2.oc_b_bit = 3; // OC2B = PD3 (Arduino D3~)
+        mtimers_.push_back(std::make_unique<vtimer>(t2, mvbus, timer_notify));
 
         // Helper for 16-bit timers 1, 3, 4
-        auto make_t16 = [&](int base_data, int timsk_data, int tifr_data, int vca, int vcb, int vovf) {
+        auto make_t16 = [&](int base_data, int timsk_data, int tifr_data, int vca, int vcb, int vovf,
+                            int oca_p = -1, int oca_b = -1, int ocb_p = -1, int ocb_b = -1) {
             vtimer::Config tc{};
             int b = base_data - 0x20;
             tc.is_16bit = true;
@@ -288,9 +313,11 @@ void atmega32::init() {
             tc.timsk = timsk_data - 0x20;
             tc.tifr = tifr_data - 0x20;
             tc.vec_compa = vca; tc.vec_compb = vcb; tc.vec_ovf = vovf;
-            mtimers_.push_back(std::make_unique<vtimer>(tc, mvbus, irq_notify));
+            tc.oc_a_port = oca_p; tc.oc_a_bit = oca_b;
+            tc.oc_b_port = ocb_p; tc.oc_b_bit = ocb_b;
+            mtimers_.push_back(std::make_unique<vtimer>(tc, mvbus, timer_notify));
         };
-        make_t16(0x80, 0x6F, 0x36, 11, 12, 13); // Timer1
+        make_t16(0x80, 0x6F, 0x36, 11, 12, 13, 1, 1, 1, 2); // Timer1: OC1A=PB1 (D9~), OC1B=PB2 (D10~)
         make_t16(0x90, 0x71, 0x38, 33, 34, 35); // Timer3
         make_t16(0xA0, 0x72, 0x39, 42, 43, 44); // Timer4
 
@@ -334,11 +361,20 @@ void atmega32::init() {
         wcfg.vec_twi = 24;
         mvtwi = new vtwi(wcfg, mvbus, irq_notify);
         mvtwi->attach_device(&moled_);
+
+        // Internal EEPROM (1024 B, I/O 0x1F..0x22)
+        veeprom::Config eecfg{};
+        eecfg.eecr = 0x1F; eecfg.eedr = 0x20; eecfg.eearl = 0x21; eecfg.eearh = 0x22;
+        eecfg.size = 1024u;
+        mveeprom = new veeprom(eecfg, mvbus);
     }
 
     mvadc->set_noise_lsb(adc_noise_lsb_);
     if (tx_callback_) {
         mvusart->set_tx_callback(tx_callback_);
+    }
+    if (mvtwi && i2c_trace_cb_) {
+        mvtwi->set_trace_callback(i2c_trace_cb_);
     }
 
     mvcpu = new vcpu(mvbus);
@@ -377,8 +413,10 @@ void atmega32::reset() {
     if (mvusart) mvusart->reset();
     if (mextint) mextint->reset();
     for (auto &t : mtimers_) t->reset();
+    sync_timer_outputs();
     if (mvspi) mvspi->reset();
     if (mvtwi) mvtwi->reset();
+    if (mveeprom) mveeprom->reset_registers(); // Preserves stored EEPROM bytes across MCU reset
     mshift595_.reset();
     moled_.reset();
     irq_count_ = 0;
@@ -395,6 +433,19 @@ void atmega32::set_tx_callback(std::function<void(uint8_t)> cb) {
 void atmega32::set_adc_noise_lsb(uint8_t lsb) {
     adc_noise_lsb_ = lsb;
     if (mvadc) mvadc->set_noise_lsb(lsb);
+}
+
+void atmega32::attach_i2c_device(I2cDevice *dev) {
+    if (mvtwi && dev) mvtwi->attach_device(dev);
+}
+
+void atmega32::detach_i2c_device(I2cDevice *dev) {
+    if (mvtwi && dev) mvtwi->detach_device(dev);
+}
+
+void atmega32::set_i2c_trace_callback(std::function<void(const std::string &)> cb) {
+    i2c_trace_cb_ = std::move(cb);
+    if (mvtwi) mvtwi->set_trace_callback(i2c_trace_cb_);
 }
 
 bool atmega32::start_vcd(const std::string &path, uint32_t clock_hz) {
@@ -504,6 +555,22 @@ void atmega32::snapshot_duty_window() {
         }
         // Keep previous multiplexed v3_seg7_duty_snap_ when 0 cycles elapsed (e.g. force_render on UI event)
     }
+
+    // Apply exact analytical duty cycles for active hardware PWM (OCnA/OCnB) outputs
+    // so analogWrite() never aliases against large JIT execution slices.
+    for (const auto &t : mtimers_) {
+        if (!t->is_running()) continue;
+        const auto &c = t->config();
+        auto apply_oc = [&](int p, int b, const vtimer::OcOutput &oc) {
+            if (oc.active && oc.is_pwm && p >= 0 && p < 5 && b >= 0 && b < 8 && ps[p] &&
+                (ps[p]->ddr_value() & (1u << b)) != 0u) {
+                port_duty_hi_snap_[p][b] = oc.duty;
+                port_duty_lo_snap_[p][b] = 1.0f - oc.duty;
+            }
+        };
+        apply_oc(c.oc_a_port, c.oc_a_bit, t->oc_a_output());
+        apply_oc(c.oc_b_port, c.oc_b_bit, t->oc_b_output());
+    }
     begin_duty_window();
 }
 
@@ -524,9 +591,32 @@ float atmega32::v3_seg7_duty(int digit, int seg) const {
 
 void atmega32::advance_timers(uint64_t cycles) {
     if (cycles == 0u) return;
+    if (mvusart && mvusart->has_pending_tx()) {
+        mvusart->advance(cycles);
+    }
+    bool any = false;
     for (auto &t : mtimers_) {
         if (t->is_running()) {
             t->advance(cycles);
+            any = true;
+        }
+    }
+    if (any) {
+        sync_timer_outputs();
+    }
+}
+
+void atmega32::sync_timer_outputs() {
+    portx *ps[5] = {mporta, mportb, mportc, mportd, mporte};
+    for (const auto &t : mtimers_) {
+        const auto &c = t->config();
+        if (c.oc_a_port >= 0 && c.oc_a_port < 5 && ps[c.oc_a_port]) {
+            auto oc = t->oc_a_output();
+            ps[c.oc_a_port]->set_alt_output(c.oc_a_bit, oc.active, oc.level);
+        }
+        if (c.oc_b_port >= 0 && c.oc_b_port < 5 && ps[c.oc_b_port]) {
+            auto oc = t->oc_b_output();
+            ps[c.oc_b_port]->set_alt_output(c.oc_b_bit, oc.active, oc.level);
         }
     }
 }
@@ -607,14 +697,16 @@ uint64_t atmega32::step_jit(int32_t budget) {
     for (const auto &t : mtimers_) {
         if (t->is_running()) { any_timer = true; break; }
     }
-    // Fast path when no interrupts/timers are active and CPU is awake (keeps full ~1.5 BIPS speed!)
-    if (!any_timer && !mvcpu->is_sleeping() && !mvcpu->interrupts_enabled()) {
+    const bool tx_pending = (mvusart && mvusart->has_pending_tx());
+    // Fast path when no interrupts/timers/pending TXC are active and CPU is awake (keeps full ~1.5 BIPS speed!)
+    if (!any_timer && !tx_pending && !mvcpu->is_sleeping() && !mvcpu->interrupts_enabled()) {
         uint64_t c0 = mvcpu->total_cycles();
         uint64_t ran = mvjit->run(budget);
         uint64_t dc = mvcpu->total_cycles() - c0;
         advance_timers(dc);
         if (ran >= static_cast<uint64_t>(budget) ||
-            (!has_running_timers() && !mvcpu->is_sleeping() && !mvcpu->interrupts_enabled())) {
+            (!has_running_timers() && !(mvusart && mvusart->has_pending_tx()) &&
+             !mvcpu->is_sleeping() && !mvcpu->interrupts_enabled())) {
             return ran;
         }
         budget -= static_cast<int32_t>(ran);
@@ -657,6 +749,9 @@ uint64_t atmega32::step_jit(int32_t budget) {
         }
 
         int32_t slice = remaining;
+        if (mvusart && mvusart->has_pending_tx() && slice > 16) {
+            slice = 16;
+        }
         if (has_running_timers() && mvcpu->interrupts_enabled()) {
             uint64_t next_ev = cycles_until_next_timer_irq();
             if (next_ev <= 4u) {

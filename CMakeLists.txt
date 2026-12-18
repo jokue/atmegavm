@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16 FATAL_ERROR)
-project(atmegavm LANGUAGES CXX)
+project(atmegavm VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -15,9 +15,15 @@ option(ATMEGAVM_BUILD_TESTS "Build unit and JIT differential tests" ON)
 
 set(CORE_SOURCES
         src/path_util.h
+        src/app_settings.cpp src/app_settings.h
+        src/json_lite.cpp src/json_lite.h
+        src/png_encode.cpp src/png_encode.h
+        src/mcp_server.cpp src/mcp_server.h
         src/signal_bus.cpp src/signal_bus.h
         src/board_config.cpp src/board_config.h
         src/firmware_loader.cpp src/firmware_loader.h
+        src/stk500.cpp src/stk500.h
+        src/arduino_link.cpp src/arduino_link.h
         src/soc.h
         src/comp.cpp src/comp.h
         src/vbus.cpp src/vbus.h
@@ -30,6 +36,8 @@ set(CORE_SOURCES
         src/vextint.cpp src/vextint.h
         src/vspi.cpp src/vspi.h
         src/vtwi.cpp src/vtwi.h
+        src/veeprom.cpp src/veeprom.h
+        src/i2c_devices.cpp src/i2c_devices.h
         src/ssd1306.cpp src/ssd1306.h
         src/vcd_writer.cpp src/vcd_writer.h
         src/vcpu.cpp src/vcpu.h
@@ -40,6 +48,9 @@ set(CORE_SOURCES
 
 add_library(atmegavm_core STATIC ${CORE_SOURCES})
 target_include_directories(atmegavm_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(WIN32)
+    target_link_libraries(atmegavm_core PUBLIC ws2_32)
+endif()
 
 if(MSVC)
     target_compile_options(atmegavm_core PRIVATE /W4 /wd4100 /wd4244 /wd4267 /GS)

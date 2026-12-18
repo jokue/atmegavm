@@ -21,7 +21,11 @@ struct GtkGuiState {
 
 int translate_keyval(guint keyval) {
     if (keyval == GDK_KEY_space) return ' ';
+    if (keyval == GDK_KEY_BackSpace) return UiEvent::kKeyBackspace;
+    if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) return UiEvent::kKeyEnter;
+    if (keyval == GDK_KEY_comma) return ',';
     if (keyval >= '0' && keyval <= '9') return static_cast<int>(keyval);
+    if (keyval >= GDK_KEY_KP_0 && keyval <= GDK_KEY_KP_9) return '0' + static_cast<int>(keyval - GDK_KEY_KP_0);
     if (keyval >= 'a' && keyval <= 'z') return std::toupper(static_cast<int>(keyval));
     if (keyval >= 'A' && keyval <= 'Z') return static_cast<int>(keyval);
     return 0;
@@ -199,6 +203,10 @@ gboolean on_motion(GtkWidget *, GdkEventMotion *ev, gpointer user_data) {
 gboolean on_key_press(GtkWidget *, GdkEventKey *ev, gpointer user_data) {
     auto *st = static_cast<GtkGuiState *>(user_data);
     if (ev->keyval == GDK_KEY_Escape) {
+        if (st && st->cb && st->cb->on_escape && st->cb->on_escape()) {
+            if (st->area) gtk_widget_queue_draw(st->area);
+            return TRUE;
+        }
         if (st && st->window) {
             gtk_widget_destroy(st->window);
         } else {
@@ -209,7 +217,7 @@ gboolean on_key_press(GtkWidget *, GdkEventKey *ev, gpointer user_data) {
     if (st && st->cb && st->cb->on_event) {
         int key = translate_keyval(ev->keyval);
         if (key > 0 && key < 128) {
-            if (st->key_down[key]) {
+            if (st->key_down[key] && key != UiEvent::kKeyBackspace) {
                 return TRUE; // Ignore X11/Wayland auto-repeat while key is held
             }
             st->key_down[key] = true;

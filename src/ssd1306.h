@@ -15,6 +15,7 @@ public:
     explicit Ssd1306Display(uint8_t addr_7bit = 0x3Cu);
 
     void reset();
+    void set_address(uint8_t addr_7bit) { addr_ = static_cast<uint8_t>(addr_7bit & 0x7Fu); }
 
     uint8_t address_7bit() const override { return addr_; }
     bool i2c_begin(bool is_read) override;

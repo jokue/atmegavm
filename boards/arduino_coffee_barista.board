@@ -1,0 +1,26 @@
+{
+  // Barista Pro I2C Coffee Machine Simulator (Arduino Uno / ATmega328P @ 16 MHz)
+  // I2C bus (A4=SDA, A5=SCL): LCD 20x4 (0x27), SSD1306 OLED (0x3C), AT24C32 EEPROM (0x50), DS3231 RTC (0x68)
+  "name": "Barista Pro I2C",
+  "description": "ATmega328P @ 16 MHz: OLED 0x3C, LCD 20x4 0x27, DS3231 0x68, AT24C32 0x50, 6 LEDs, 4 Controls",
+  "mcu": "atmega328p",
+  "skin": "coffee",
+  "components": [
+    { "type": "led", "label": "PWR",   "pin": "PB5", "active": "high", "color": "#22c55e" },
+    { "type": "led", "label": "HEAT",  "pin": "PB1", "active": "high", "color": "#ef4444" },
+    { "type": "led", "label": "READY", "pin": "PB0", "active": "high", "color": "#10b981" },
+    { "type": "led", "label": "BREW",  "pin": "PD6", "active": "high", "color": "#f59e0b" },
+    { "type": "led", "label": "STEAM", "pin": "PD5", "active": "high", "color": "#38bdf8" },
+    { "type": "led", "label": "WATER", "pin": "PD3", "active": "high", "color": "#3b82f6" },
+
+    { "type": "lcd2004", "label": "LCD",     "addr": "0x27", "blue": true },
+    { "type": "oled",    "label": "OLED",    "addr": "0x3C" },
+    { "type": "ds3231",  "label": "DS3231",  "addr": "0x68" },
+    { "type": "at24c",   "label": "AT24C32", "addr": "0x50", "size": 4096 },
+
+    { "type": "button", "label": "DRINK", "pin": "PD2", "pull": "up", "mode": "momentary", "key": "1" },
+    { "type": "button", "label": "STR",   "pin": "PD4", "pull": "up", "mode": "momentary", "key": "2" },
+    { "type": "button", "label": "BREW",  "pin": "PD7", "pull": "up", "mode": "momentary", "key": "3" },
+    { "type": "switch", "label": "STEAM", "pin": "PB4", "pull": "up", "mode": "toggle",    "key": "4" }
+  ]
+}

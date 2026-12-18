@@ -1,20 +1,46 @@
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
 #include <cassert>
 #include <chrono>
 #include <clocale>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
+#include "app_settings.h"
+#include "arduino_link.h"
 #include "atmega32.h"
 #include "board_config.h"
 #include "firmware_loader.h"
+#include "i2c_devices.h"
+#include "json_lite.h"
+#include "mcp_server.h"
+#include "png_encode.h"
 #include "signal_bus.h"
 #include "vcpu.h"
 #include "vjit.h"
@@ -2258,6 +2284,1057 @@ void test_security_and_hardening() {
     }
 }
 
+void test_arduino_uno_pwm_autoreload_and_stk500() {
+    // 1. Hardware PWM output compare (COMnA/B) for Arduino analogWrite()
+    {
+        atmega32 mcu(McuModel::ATmega328PB);
+        mcu.init();
+        std::vector<uint8_t> bin;
+        // PD6 (OC0A) & PB1 (OC1A) as outputs; set PORTD bit 6 = 1 to verify alt override doesn't clobber PORTD latch
+        emit16(bin, op_ldi(16, 0x40u));
+        emit16(bin, op_out(portx::DDRD_328, 16));
+        emit16(bin, op_out(portx::PORTD_328, 16));
+        emit16(bin, op_ldi(16, 0x02u));
+        emit16(bin, op_out(portx::DDRB_328, 16));
+        // Timer0: Fast PWM (WGM01|WGM00=3), COM0A1=1 (non-inverting -> 0x83), OCR0A=127 (duty 128/256=0.5), CS0=3 (/64)
+        emit16(bin, op_ldi(16, 127u)); emit16(bin, op_out(0x27u, 16));
+        emit16(bin, op_ldi(16, 0x83u)); emit16(bin, op_out(0x24u, 16));
+        emit16(bin, op_ldi(16, 0x03u)); emit16(bin, op_out(0x25u, 16));
+        // Timer1: Phase-correct PWM 8-bit (WGM10=1), COM1A1=1 (0x81), OCR1AL=64 (duty 64/255), CS1=3 (/64)
+        emit16(bin, op_ldi(16, 0x00u)); emit_sts(bin, 0x0089u, 16);
+        emit16(bin, op_ldi(16, 64u));   emit_sts(bin, 0x0088u, 16);
+        emit16(bin, op_ldi(16, 0x81u)); emit_sts(bin, 0x0080u, 16);
+        emit16(bin, op_ldi(16, 0x03u)); emit_sts(bin, 0x0081u, 16);
+        emit16(bin, op_rjmp(-1));
+        mcu.flash_bytes(bin.data(), bin.size());
+
+        mcu.begin_duty_window();
+        mcu.run_cycles(50000u, vjit::is_supported());
+        mcu.snapshot_duty_window();
+
+        float d_pd6 = mcu.port_pin_duty(3, 6);
+        float d_pb1 = mcu.port_pin_duty(1, 1);
+        CHECK(std::fabs(d_pd6 - 0.5f) < 0.01f);
+        CHECK(std::fabs(d_pb1 - (64.0f / 255.0f)) < 0.01f);
+        CHECK_EQ(mcu.port_d()->port_value(), 0x40u); // Raw PORTD latch untouched by timer override
+        // Pin with DDR=0 (PD5 / OC0B) stays at 0 duty even if COM0B were enabled
+        CHECK(mcu.port_pin_duty(3, 5) < 0.001f);
+    }
+
+    // 2. Arduino Uno preset & .board file
+    {
+        atmegavm::BoardConfig cfg;
+        std::string err;
+        CHECK(atmegavm::load_board_preset_or_file("uno", cfg, err));
+        CHECK(cfg.name == "Arduino Uno");
+        CHECK(cfg.has_mcu && cfg.mcu == McuModel::ATmega328PB);
+        CHECK(cfg.skin == "arduino");
+        CHECK_EQ(cfg.leds.size(), 7u);
+        CHECK(cfg.leds[0].pin.kind == atmegavm::PinRef::Kind::PB && cfg.leds[0].pin.bit == 5u && !cfg.leds[0].active_low);
+
+        SpicboardUi ui;
+        ui.select_board_preset(6);
+        CHECK(ui.mcu()->is_328pb());
+        CHECK_EQ(ui.led_count(), 7u);
+
+        atmegavm::BoardConfig file_cfg;
+        CHECK(atmegavm::load_board_config_from_file("boards/arduino_uno.board", file_cfg, err));
+        CHECK_EQ(file_cfg.leds.size(), 7u);
+    }
+
+    // 3. Auto-reload watcher (valid update reloads, invalid partial write is ignored, toggle works)
+    {
+        const std::string fw_path = "atmegavm_test_watch.tmp.hex";
+        auto write_hex = [&](uint8_t b0, uint8_t b1) {
+            uint8_t sum = static_cast<uint8_t>(2u + b0 + b1);
+            uint8_t cks = static_cast<uint8_t>(-sum);
+            char line[32];
+            snprintf(line, sizeof(line), ":02000000%02X%02X%02X\n:00000001FF\n", b0, b1, cks);
+            std::ofstream ofs(fw_path, std::ios::binary | std::ios::trunc);
+            ofs << line;
+        };
+        write_hex(0x01u, 0x20u);
+        SpicboardUi ui;
+        CHECK(ui.load_binary_file(fw_path));
+        CHECK_EQ(ui.mcu()->cpu()->fetch_flash_word(0u), 0x2001u);
+
+        // Write broken HEX -> must keep 0x2001
+        {
+            std::ofstream ofs(fw_path, std::ios::binary | std::ios::trunc);
+            ofs << ":02000000DEAD00\n"; // bad checksum
+        }
+        CHECK(!ui.check_auto_reload(1000000000LL, true));
+        CHECK_EQ(ui.mcu()->cpu()->fetch_flash_word(0u), 0x2001u);
+
+        // Write valid updated HEX + bump mtime
+        write_hex(0x34u, 0x12u);
+        std::error_code ec;
+        auto ft = std::filesystem::last_write_time(fw_path, ec);
+        std::filesystem::last_write_time(fw_path, ft + std::chrono::seconds(2), ec);
+        CHECK(ui.check_auto_reload(2000000000LL, true));
+        CHECK_EQ(ui.mcu()->cpu()->fetch_flash_word(0u), 0x1234u);
+
+        // Disabled auto-reload does not reload
+        ui.set_auto_reload(false);
+        write_hex(0x78u, 0x56u);
+        std::filesystem::last_write_time(fw_path, ft + std::chrono::seconds(4), ec);
+        CHECK(!ui.check_auto_reload(3000000000LL, true));
+        CHECK_EQ(ui.mcu()->cpu()->fetch_flash_word(0u), 0x1234u);
+        std::remove(fw_path.c_str());
+    }
+
+    // 4. Stk500Bootloader state machine (transparency, upload + verify, bounds, timeout)
+    {
+        atmegavm::Stk500Bootloader bl;
+        std::vector<uint8_t> tx, uart_rx, committed;
+        int resets = 0;
+        bl.set_serial_tx([&](const uint8_t *d, size_t n) { tx.insert(tx.end(), d, d + n); });
+        bl.set_uart_rx([&](uint8_t b) { uart_rx.push_back(b); });
+        bl.set_flash_commit([&](const std::vector<uint8_t> &img) { committed = img; });
+        bl.set_reset_callback([&]() { ++resets; });
+        auto feed = [&](std::initializer_list<uint8_t> bytes, int64_t t) {
+            for (uint8_t b : bytes) bl.on_host_byte(b, t);
+        };
+
+        // In Idle mode, ASCII "0 " (0x30 0x20) must pass straight through to UART!
+        feed({0x30u, 0x20u}, 0);
+        CHECK_EQ(bl.mode(), atmegavm::Stk500Bootloader::Mode::Idle);
+        CHECK_EQ(uart_rx.size(), 2u);
+        CHECK(tx.empty());
+        uart_rx.clear();
+
+        // While Armed, non-sync bytes ("0x") pass through and return to Idle
+        bl.arm(100, 1000, true);
+        CHECK_EQ(resets, 1);
+        feed({'0', 'x'}, 150);
+        CHECK_EQ(bl.mode(), atmegavm::Stk500Bootloader::Mode::Idle);
+        CHECK(uart_rx.size() == 2u && uart_rx[0] == '0' && uart_rx[1] == 'x');
+        uart_rx.clear();
+
+        // Full avrdude-style sync -> sign -> load_addr -> prog_page -> read_page -> leave_progmode
+        bl.arm(200, 1000, true);
+        feed({0x30u, 0x20u}, 210); // STK_GET_SYNC
+        CHECK(bl.is_programming());
+        CHECK(tx == std::vector<uint8_t>({0x14u, 0x10u}));
+        tx.clear();
+
+        // MCU TX is suppressed during Programming
+        bl.on_mcu_tx_byte('Z');
+        CHECK(tx.empty());
+
+        feed({0x75u, 0x20u}, 220); // STK_READ_SIGN
+        CHECK(tx == std::vector<uint8_t>({0x14u, 0x1Eu, 0x95u, 0x0Fu, 0x10u}));
+        tx.clear();
+
+        feed({0x41u, 0x81u, 0x20u}, 225); // STK_GET_PARAMETER(SW_MAJOR)
+        CHECK(tx == std::vector<uint8_t>({0x14u, 0x08u, 0x10u}));
+        tx.clear();
+
+        feed({0x50u, 0x20u}, 230); // STK_ENTER_PROGMODE
+        CHECK(tx == std::vector<uint8_t>({0x14u, 0x10u}));
+        tx.clear();
+
+        feed({0x55u, 0x00u, 0x00u, 0x20u}, 235); // STK_LOAD_ADDRESS(0)
+        tx.clear();
+
+        // STK_PROG_PAGE 4 bytes Flash: FF CF 00 00
+        feed({0x64u, 0x00u, 0x04u, 'F', 0xFFu, 0xCFu, 0x00u, 0x00u, 0x20u}, 240);
+        CHECK(tx == std::vector<uint8_t>({0x14u, 0x10u}));
+        tx.clear();
+
+        // Verify readback
+        feed({0x55u, 0x00u, 0x00u, 0x20u}, 245);
+        tx.clear();
+        feed({0x74u, 0x00u, 0x04u, 'F', 0x20u}, 250);
+        CHECK(tx == std::vector<uint8_t>({0x14u, 0xFFu, 0xCFu, 0x00u, 0x00u, 0x10u}));
+        tx.clear();
+
+        // Oversized page (> 256) must return STK_NOSYNC (0x15)
+        feed({0x64u, 0x02u, 0x00u}, 255);
+        CHECK(tx == std::vector<uint8_t>({0x15u}));
+        tx.clear();
+
+        // Leave progmode commits flash atomically
+        feed({0x51u, 0x20u}, 260);
+        CHECK(!bl.is_programming());
+        CHECK(committed == std::vector<uint8_t>({0xFFu, 0xCFu, 0x00u, 0x00u}));
+        tx.clear();
+
+        // After leaving, MCU TX passes through again
+        bl.on_mcu_tx_byte('A');
+        CHECK(tx == std::vector<uint8_t>({'A'}));
+
+        // Aborted session (timeout before STK_LEAVE_PROGMODE) must NOT overwrite committed flash
+        committed.clear();
+        bl.arm(1000, 1000, false);
+        feed({0x30u, 0x20u, 0x64u, 0x00u, 0x02u, 'F', 0xAAu, 0x55u, 0x20u}, 1010);
+        bl.poll(20000);
+        CHECK_EQ(bl.mode(), atmegavm::Stk500Bootloader::Mode::Idle);
+        CHECK(committed.empty());
+    }
+
+    // 5. ArduinoLink loopback TCP handshake on ephemeral port 0
+    {
+        atmegavm::ArduinoLink link;
+        std::string err;
+        CHECK(link.open_tcp(0u, err));
+        CHECK(link.bound_port() > 0u);
+#ifdef _WIN32
+        SOCKET cs = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        CHECK(cs != INVALID_SOCKET);
+#else
+        int cs = ::socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(cs >= 0);
+#endif
+        sockaddr_in dst{};
+        dst.sin_family = AF_INET;
+        dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        dst.sin_port = htons(link.bound_port());
+        CHECK(::connect(cs, reinterpret_cast<const sockaddr *>(&dst), sizeof(dst)) == 0);
+
+        const uint8_t req[4] = {0x30u, 0x20u, 0x75u, 0x20u}; // SYNC + READ_SIGN
+        CHECK(::send(cs, reinterpret_cast<const char *>(req), sizeof(req), 0) == 4);
+        for (int i = 0; i < 40; ++i) {
+            link.poll(i * 5);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        uint8_t resp[16]{};
+        size_t total = 0;
+        for (int i = 0; i < 40 && total < 7u; ++i) {
+            link.poll(500 + i * 5);
+            int r = static_cast<int>(::recv(cs, reinterpret_cast<char *>(resp + total),
+                                            static_cast<int>(sizeof(resp) - total), 0));
+            if (r > 0) total += static_cast<size_t>(r);
+            else break;
+        }
+        CHECK_EQ(total, 7u);
+        CHECK(resp[0] == 0x14u && resp[1] == 0x10u);
+        CHECK(resp[2] == 0x14u && resp[3] == 0x1Eu && resp[4] == 0x95u && resp[5] == 0x0Fu && resp[6] == 0x10u);
+#ifdef _WIN32
+        closesocket(cs);
+#else
+        ::close(cs);
+#endif
+    }
+}
+
+void test_i2c_peripherals_and_eeprom() {
+    auto i2c_in = [](vtwi *twi, int reg) -> uint8_t {
+        uint16_t v = 0;
+        twi->in(reg, &v);
+        return static_cast<uint8_t>(v & 0xFFu);
+    };
+    auto i2c_start = [&](vtwi *twi, int twcr, int twsr) -> uint8_t {
+        twi->out(twcr, 0xA4u); // TWINT | TWSTA | TWEN
+        return static_cast<uint8_t>(i2c_in(twi, twsr) & 0xF8u);
+    };
+    auto i2c_tx = [&](vtwi *twi, int twcr, int twsr, int twdr, uint8_t b) -> uint8_t {
+        twi->out(twdr, b);
+        twi->out(twcr, 0x84u); // TWINT | TWEN
+        return static_cast<uint8_t>(i2c_in(twi, twsr) & 0xF8u);
+    };
+    auto i2c_rx = [&](vtwi *twi, int twcr, int twdr, bool ack) -> uint8_t {
+        twi->out(twcr, ack ? 0xC4u : 0x84u);
+        return i2c_in(twi, twdr);
+    };
+    auto i2c_stop = [&](vtwi *twi, int twcr) {
+        twi->out(twcr, 0x94u); // TWINT | TWSTO | TWEN
+    };
+
+    // 1. Repeated START semantics, device switching stop count, and bounded trace callback
+    {
+        struct ProbeDev : I2cDevice {
+            uint8_t addr;
+            int begins = 0, stops = 0;
+            uint8_t last_w = 0;
+            explicit ProbeDev(uint8_t a) : addr(a) {}
+            uint8_t address_7bit() const override { return addr; }
+            bool i2c_begin(bool) override { ++begins; return true; }
+            bool i2c_write(uint8_t b) override { last_w = b; return true; }
+            uint8_t i2c_read(bool) override { return static_cast<uint8_t>(last_w ^ 0x5Au); }
+            void i2c_stop() override { ++stops; }
+        };
+        atmega32 mcu(McuModel::ATmega328PB);
+        mcu.init();
+        ProbeDev p1(0x41u), p2(0x42u);
+        atmegavm::Bme280Device bme(0x76u, false);
+        mcu.attach_i2c_device(&p1);
+        mcu.attach_i2c_device(&p2);
+        mcu.attach_i2c_device(&bme);
+
+        std::vector<std::string> traces;
+        mcu.set_i2c_trace_callback([&](const std::string &l) { traces.push_back(l); });
+
+        vtwi *t = mcu.twi();
+        constexpr int kTwsr = 0x99, kTwdr = 0x9B, kTwcr = 0x9C;
+        CHECK_EQ(i2c_start(t, kTwcr, kTwsr), 0x08u);
+        CHECK_EQ(i2c_tx(t, kTwcr, kTwsr, kTwdr, static_cast<uint8_t>(0x41u << 1u)), 0x18u);
+        CHECK_EQ(i2c_tx(t, kTwcr, kTwsr, kTwdr, 0x33u), 0x28u);
+        CHECK_EQ(i2c_start(t, kTwcr, kTwsr), 0x10u); // Repeated START
+        CHECK_EQ(i2c_tx(t, kTwcr, kTwsr, kTwdr, static_cast<uint8_t>((0x41u << 1u) | 1u)), 0x40u);
+        CHECK_EQ(p1.stops, 0); // Same device must NOT be stopped across Sr
+        CHECK_EQ(i2c_rx(t, kTwcr, kTwdr, false), 0x69u);
+        CHECK_EQ(i2c_start(t, kTwcr, kTwsr), 0x10u); // Switch device across Sr -> stops p1
+        CHECK_EQ(i2c_tx(t, kTwcr, kTwsr, kTwdr, static_cast<uint8_t>((0x42u << 1u) | 1u)), 0x40u);
+        CHECK_EQ(p1.stops, 1);
+        CHECK_EQ(p2.stops, 0);
+        (void) i2c_rx(t, kTwcr, kTwdr, false);
+        i2c_stop(t, kTwcr);
+        CHECK_EQ(p2.stops, 1);
+
+        // BME280 chip ID trace
+        traces.clear();
+        CHECK_EQ(i2c_start(t, kTwcr, kTwsr), 0x08u);
+        CHECK_EQ(i2c_tx(t, kTwcr, kTwsr, kTwdr, static_cast<uint8_t>(0x76u << 1u)), 0x18u);
+        CHECK_EQ(i2c_tx(t, kTwcr, kTwsr, kTwdr, 0xD0u), 0x28u);
+        CHECK_EQ(i2c_start(t, kTwcr, kTwsr), 0x10u);
+        CHECK_EQ(i2c_tx(t, kTwcr, kTwsr, kTwdr, static_cast<uint8_t>((0x76u << 1u) | 1u)), 0x40u);
+        CHECK_EQ(i2c_rx(t, kTwcr, kTwdr, false), 0x60u);
+        i2c_stop(t, kTwcr);
+        CHECK_EQ(traces.size(), 1u);
+        CHECK(traces[0] == "S 76+W D0 Sr 76+R 60! P");
+
+        // Long transaction is bounded with ellipsis
+        traces.clear();
+        CHECK_EQ(i2c_start(t, kTwcr, kTwsr), 0x08u);
+        CHECK_EQ(i2c_tx(t, kTwcr, kTwsr, kTwdr, static_cast<uint8_t>(0x41u << 1u)), 0x18u);
+        for (int i = 0; i < 64; ++i) (void) i2c_tx(t, kTwcr, kTwsr, kTwdr, static_cast<uint8_t>(i));
+        i2c_stop(t, kTwcr);
+        CHECK_EQ(traces.size(), 1u);
+        CHECK(traces[0].find("...") != std::string::npos);
+        CHECK(traces[0].size() <= 270u);
+
+        // Detach removes device cleanly
+        mcu.detach_i2c_device(&p1);
+        CHECK_EQ(i2c_start(t, kTwcr, kTwsr), 0x08u);
+        CHECK_EQ(i2c_tx(t, kTwcr, kTwsr, kTwdr, static_cast<uint8_t>(0x41u << 1u)), 0x20u); // SLA+W NACK
+        i2c_stop(t, kTwcr);
+
+        mcu.detach_i2c_device(&p2);
+        mcu.detach_i2c_device(&bme);
+        mcu.set_i2c_trace_callback(nullptr);
+    }
+
+    // 2. BME280 verbatim Bosch datasheet int32/int64 compensation formulas + BMP280 ID
+    {
+        atmega32 mcu(McuModel::ATmega328PB);
+        mcu.init();
+        atmegavm::Bme280Device bme(0x76u, false);
+        atmegavm::Bme280Device bmp(0x77u, true);
+        mcu.attach_i2c_device(&bme);
+        mcu.attach_i2c_device(&bmp);
+        vtwi *t = mcu.twi();
+        constexpr int kTwsr = 0x99, kTwdr = 0x9B, kTwcr = 0x9C;
+
+        auto read_regs = [&](uint8_t addr, uint8_t reg, uint8_t *buf, size_t n) {
+            CHECK_EQ(i2c_start(t, kTwcr, kTwsr), 0x08u);
+            CHECK_EQ(i2c_tx(t, kTwcr, kTwsr, kTwdr, static_cast<uint8_t>(addr << 1u)), 0x18u);
+            CHECK_EQ(i2c_tx(t, kTwcr, kTwsr, kTwdr, reg), 0x28u);
+            CHECK_EQ(i2c_start(t, kTwcr, kTwsr), 0x10u);
+            CHECK_EQ(i2c_tx(t, kTwcr, kTwsr, kTwdr, static_cast<uint8_t>((addr << 1u) | 1u)), 0x40u);
+            for (size_t i = 0; i < n; ++i) buf[i] = i2c_rx(t, kTwcr, kTwdr, i + 1u < n);
+            i2c_stop(t, kTwcr);
+        };
+
+        uint8_t id_bmp = 0, st_bme = 0xFFu;
+        read_regs(0x77u, 0xD0u, &id_bmp, 1u);
+        read_regs(0x76u, 0xF3u, &st_bme, 1u);
+        CHECK_EQ(id_bmp, 0x58u);
+        CHECK_EQ(st_bme, 0x00u);
+
+        uint8_t c1[26]{}, c2[7]{};
+        read_regs(0x76u, 0x88u, c1, sizeof(c1));
+        read_regs(0x76u, 0xE1u, c2, sizeof(c2));
+        auto u16le = [](const uint8_t *p) -> uint16_t { return static_cast<uint16_t>(p[0] | (p[1] << 8u)); };
+        auto s16le = [&](const uint8_t *p) -> int16_t { return static_cast<int16_t>(u16le(p)); };
+        const uint16_t dig_T1 = u16le(c1 + 0);
+        const int16_t  dig_T2 = s16le(c1 + 2), dig_T3 = s16le(c1 + 4);
+        const uint16_t dig_P1 = u16le(c1 + 6);
+        const int16_t  dig_P2 = s16le(c1 + 8),  dig_P3 = s16le(c1 + 10), dig_P4 = s16le(c1 + 12);
+        const int16_t  dig_P5 = s16le(c1 + 14), dig_P6 = s16le(c1 + 16), dig_P7 = s16le(c1 + 18);
+        const int16_t  dig_P8 = s16le(c1 + 20), dig_P9 = s16le(c1 + 22);
+        const uint8_t  dig_H1 = c1[25];
+        const int16_t  dig_H2 = s16le(c2 + 0);
+        const uint8_t  dig_H3 = c2[2];
+        const int16_t  dig_H4 = static_cast<int16_t>((c2[3] << 4) | (c2[4] & 0x0F));
+        const int16_t  dig_H5 = static_cast<int16_t>((c2[5] << 4) | (c2[4] >> 4));
+        const int8_t   dig_H6 = static_cast<int8_t>(c2[6]);
+
+        const float pts[2][3] = {{-15.0f, 950.5f, 12.25f}, {24.75f, 1013.25f, 62.5f}};
+        for (const auto &pt : pts) {
+            bme.set_temperature_c(pt[0]);
+            bme.set_pressure_hpa(pt[1]);
+            bme.set_humidity_pct(pt[2]);
+            uint8_t raw[8]{};
+            read_regs(0x76u, 0xF7u, raw, 8u);
+            const int32_t adc_P = (static_cast<int32_t>(raw[0]) << 12) | (static_cast<int32_t>(raw[1]) << 4) | (raw[2] >> 4);
+            const int32_t adc_T = (static_cast<int32_t>(raw[3]) << 12) | (static_cast<int32_t>(raw[4]) << 4) | (raw[5] >> 4);
+            const int32_t adc_H = (static_cast<int32_t>(raw[6]) << 8) | raw[7];
+
+            int32_t tv1 = ((((adc_T >> 3) - (static_cast<int32_t>(dig_T1) << 1))) * static_cast<int32_t>(dig_T2)) >> 11;
+            int32_t tv2 = (((((adc_T >> 4) - static_cast<int32_t>(dig_T1)) * ((adc_T >> 4) - static_cast<int32_t>(dig_T1))) >> 12) *
+                           static_cast<int32_t>(dig_T3)) >> 14;
+            int32_t t_fine = tv1 + tv2;
+            double temp_c = static_cast<double>((t_fine * 5 + 128) >> 8) / 100.0;
+
+            int64_t pv1 = static_cast<int64_t>(t_fine) - 128000;
+            int64_t pv2 = pv1 * pv1 * static_cast<int64_t>(dig_P6);
+            pv2 = pv2 + ((pv1 * static_cast<int64_t>(dig_P5)) << 17);
+            pv2 = pv2 + (static_cast<int64_t>(dig_P4) << 35);
+            pv1 = ((pv1 * pv1 * static_cast<int64_t>(dig_P3)) >> 8) + ((pv1 * static_cast<int64_t>(dig_P2)) << 12);
+            pv1 = ((((static_cast<int64_t>(1) << 47) + pv1)) * static_cast<int64_t>(dig_P1)) >> 33;
+            int64_t p = 1048576 - adc_P;
+            p = (((p << 31) - pv2) * 3125) / pv1;
+            pv1 = (static_cast<int64_t>(dig_P9) * (p >> 13) * (p >> 13)) >> 25;
+            pv2 = (static_cast<int64_t>(dig_P8) * p) >> 19;
+            p = ((p + pv1 + pv2) >> 8) + (static_cast<int64_t>(dig_P7) << 4);
+            double press_hpa = static_cast<double>(p) / 25600.0;
+
+            int32_t hx = t_fine - 76800;
+            hx = (((((adc_H << 14) - (static_cast<int32_t>(dig_H4) << 20) - (static_cast<int32_t>(dig_H5) * hx)) + 16384) >> 15) *
+                  (((((((hx * static_cast<int32_t>(dig_H6)) >> 10) * (((hx * static_cast<int32_t>(dig_H3)) >> 11) + 32768)) >> 10) +
+                     2097152) * static_cast<int32_t>(dig_H2) + 8192) >> 14));
+            hx = hx - (((((hx >> 15) * (hx >> 15)) >> 7) * static_cast<int32_t>(dig_H1)) >> 4);
+            double hum_pct = static_cast<double>(hx >> 12) / 1024.0;
+
+            CHECK(std::fabs(temp_c - pt[0]) < 0.02);
+            CHECK(std::fabs(press_hpa - pt[1]) < 0.02);
+            CHECK(std::fabs(hum_pct - pt[2]) < 0.05);
+        }
+
+        // Write ctrl_meas (0xF4), verify readback, then soft-reset (0xE0 = 0xB6)
+        CHECK_EQ(i2c_start(t, kTwcr, kTwsr), 0x08u);
+        (void) i2c_tx(t, kTwcr, kTwsr, kTwdr, static_cast<uint8_t>(0x76u << 1u));
+        (void) i2c_tx(t, kTwcr, kTwsr, kTwdr, 0xF4u);
+        (void) i2c_tx(t, kTwcr, kTwsr, kTwdr, 0x27u);
+        i2c_stop(t, kTwcr);
+        uint8_t cm = 0;
+        read_regs(0x76u, 0xF4u, &cm, 1u);
+        CHECK_EQ(cm, 0x27u);
+        CHECK_EQ(i2c_start(t, kTwcr, kTwsr), 0x08u);
+        (void) i2c_tx(t, kTwcr, kTwsr, kTwdr, static_cast<uint8_t>(0x76u << 1u));
+        (void) i2c_tx(t, kTwcr, kTwsr, kTwdr, 0xE0u);
+        (void) i2c_tx(t, kTwcr, kTwsr, kTwdr, 0xB6u);
+        i2c_stop(t, kTwcr);
+        read_regs(0x76u, 0xF4u, &cm, 1u);
+        CHECK_EQ(cm, 0x00u);
+
+        mcu.detach_i2c_device(&bme);
+        mcu.detach_i2c_device(&bmp);
+    }
+
+    // 3. DS3231, PCF8574 LCD, AT24C32, BH1750
+    {
+        atmega32 mcu(McuModel::ATmega328PB);
+        mcu.init();
+        atmegavm::Ds3231Device rtc(0x68u);
+        atmegavm::Pcf8574LcdDevice lcd(0x27u, 16, 2);
+        atmegavm::At24cEepromDevice eep(0x50u, 4096u);
+        atmegavm::Bh1750Device bh(0x23u);
+        mcu.attach_i2c_device(&rtc);
+        mcu.attach_i2c_device(&lcd);
+        mcu.attach_i2c_device(&eep);
+        mcu.attach_i2c_device(&bh);
+        vtwi *t = mcu.twi();
+        constexpr int kTwsr = 0x99, kTwdr = 0x9B, kTwcr = 0x9C;
+
+        // DS3231 fixed BCD + write adjust + temperature
+        rtc.set_fixed_datetime(2026, 12, 17, 4, 19, 35, 42);
+        CHECK_EQ(i2c_start(t, kTwcr, kTwsr), 0x08u);
+        (void) i2c_tx(t, kTwcr, kTwsr, kTwdr, static_cast<uint8_t>(0x68u << 1u));
+        (void) i2c_tx(t, kTwcr, kTwsr, kTwdr, 0x00u);
+        CHECK_EQ(i2c_start(t, kTwcr, kTwsr), 0x10u);
+        (void) i2c_tx(t, kTwcr, kTwsr, kTwdr, static_cast<uint8_t>((0x68u << 1u) | 1u));
+        const uint8_t exp_bcd[7] = {0x42u, 0x35u, 0x19u, 0x04u, 0x17u, 0x12u, 0x26u};
+        for (int i = 0; i < 7; ++i) CHECK_EQ(i2c_rx(t, kTwcr, kTwdr, i < 6), exp_bcd[i]);
+        i2c_stop(t, kTwcr);
+
+        rtc.set_temperature_c(23.75f);
+        CHECK_EQ(i2c_start(t, kTwcr, kTwsr), 0x08u);
+        (void) i2c_tx(t, kTwcr, kTwsr, kTwdr, static_cast<uint8_t>(0x68u << 1u));
+        (void) i2c_tx(t, kTwcr, kTwsr, kTwdr, 0x11u);
+        CHECK_EQ(i2c_start(t, kTwcr, kTwsr), 0x10u);
+        (void) i2c_tx(t, kTwcr, kTwsr, kTwdr, static_cast<uint8_t>((0x68u << 1u) | 1u));
+        CHECK_EQ(i2c_rx(t, kTwcr, kTwdr, true), 0x17u);
+        CHECK_EQ(i2c_rx(t, kTwcr, kTwdr, false), 0xC0u);
+        i2c_stop(t, kTwcr);
+
+        rtc.set_temperature_c(-1.25f);
+        CHECK_EQ(i2c_start(t, kTwcr, kTwsr), 0x08u);
+        (void) i2c_tx(t, kTwcr, kTwsr, kTwdr, static_cast<uint8_t>(0x68u << 1u));
+        (void) i2c_tx(t, kTwcr, kTwsr, kTwdr, 0x11u);
+        CHECK_EQ(i2c_start(t, kTwcr, kTwsr), 0x10u);
+        (void) i2c_tx(t, kTwcr, kTwsr, kTwdr, static_cast<uint8_t>((0x68u << 1u) | 1u));
+        CHECK_EQ(i2c_rx(t, kTwcr, kTwdr, true), 0xFEu);
+        CHECK_EQ(i2c_rx(t, kTwcr, kTwdr, false), 0xC0u);
+        i2c_stop(t, kTwcr);
+
+        CHECK_EQ(i2c_start(t, kTwcr, kTwsr), 0x08u);
+        (void) i2c_tx(t, kTwcr, kTwsr, kTwdr, static_cast<uint8_t>(0x68u << 1u));
+        (void) i2c_tx(t, kTwcr, kTwsr, kTwdr, 0x00u);
+        (void) i2c_tx(t, kTwcr, kTwsr, kTwdr, 0x11u);
+        (void) i2c_tx(t, kTwcr, kTwsr, kTwdr, 0x22u);
+        i2c_stop(t, kTwcr);
+        CHECK_EQ(i2c_start(t, kTwcr, kTwsr), 0x08u);
+        (void) i2c_tx(t, kTwcr, kTwsr, kTwdr, static_cast<uint8_t>(0x68u << 1u));
+        (void) i2c_tx(t, kTwcr, kTwsr, kTwdr, 0x00u);
+        CHECK_EQ(i2c_start(t, kTwcr, kTwsr), 0x10u);
+        (void) i2c_tx(t, kTwcr, kTwsr, kTwdr, static_cast<uint8_t>((0x68u << 1u) | 1u));
+        CHECK_EQ(i2c_rx(t, kTwcr, kTwdr, true), 0x11u);
+        CHECK_EQ(i2c_rx(t, kTwcr, kTwdr, false), 0x22u);
+        i2c_stop(t, kTwcr);
+
+        // PCF8574 LCD 4-bit init, write text, drop RS with EN, clear, backlight
+        auto pcf_write = [&](uint8_t b) {
+            CHECK_EQ(i2c_start(t, kTwcr, kTwsr), 0x08u);
+            CHECK_EQ(i2c_tx(t, kTwcr, kTwsr, kTwdr, static_cast<uint8_t>(0x27u << 1u)), 0x18u);
+            CHECK_EQ(i2c_tx(t, kTwcr, kTwsr, kTwdr, b), 0x28u);
+            i2c_stop(t, kTwcr);
+        };
+        auto lcd_nib = [&](uint8_t n, uint8_t rs, bool bl = true) {
+            uint8_t hi = static_cast<uint8_t>(((n & 0x0Fu) << 4u) | (bl ? 0x08u : 0x00u) | 0x04u | rs);
+            uint8_t lo = static_cast<uint8_t>(bl ? 0x08u : 0x00u); // intentionally drop RS alongside EN
+            pcf_write(hi);
+            pcf_write(lo);
+        };
+        auto lcd_byte = [&](uint8_t b, uint8_t rs) {
+            lcd_nib(static_cast<uint8_t>(b >> 4u), rs);
+            lcd_nib(static_cast<uint8_t>(b & 0x0Fu), rs);
+        };
+        lcd_nib(0x03u, 0u); lcd_nib(0x03u, 0u); lcd_nib(0x03u, 0u); lcd_nib(0x02u, 0u);
+        lcd_byte(0x28u, 0u); lcd_byte(0x0Cu, 0u); lcd_byte(0x01u, 0u); lcd_byte(0x06u, 0u);
+        for (char c : std::string("Hello I2C!")) lcd_byte(static_cast<uint8_t>(c), 1u);
+        lcd_byte(0xC0u, 0u);
+        for (char c : std::string("Line 2")) lcd_byte(static_cast<uint8_t>(c), 1u);
+        CHECK(lcd.line(0) == "Hello I2C!      ");
+        CHECK(lcd.line(1) == "Line 2          ");
+        CHECK(lcd.backlight());
+        lcd_byte(0x01u, 0u);
+        CHECK(lcd.line(0) == std::string(16, ' '));
+        pcf_write(0x00u);
+        CHECK(!lcd.backlight());
+
+        // AT24C32 16-bit write + Sr readback
+        CHECK_EQ(eep.read_byte(0x0123u), 0xFFu);
+        CHECK_EQ(i2c_start(t, kTwcr, kTwsr), 0x08u);
+        (void) i2c_tx(t, kTwcr, kTwsr, kTwdr, static_cast<uint8_t>(0x50u << 1u));
+        (void) i2c_tx(t, kTwcr, kTwsr, kTwdr, 0x01u);
+        (void) i2c_tx(t, kTwcr, kTwsr, kTwdr, 0x23u);
+        (void) i2c_tx(t, kTwcr, kTwsr, kTwdr, 0xABu);
+        (void) i2c_tx(t, kTwcr, kTwsr, kTwdr, 0xCDu);
+        i2c_stop(t, kTwcr);
+        CHECK_EQ(i2c_start(t, kTwcr, kTwsr), 0x08u);
+        (void) i2c_tx(t, kTwcr, kTwsr, kTwdr, static_cast<uint8_t>(0x50u << 1u));
+        (void) i2c_tx(t, kTwcr, kTwsr, kTwdr, 0x01u);
+        (void) i2c_tx(t, kTwcr, kTwsr, kTwdr, 0x23u);
+        CHECK_EQ(i2c_start(t, kTwcr, kTwsr), 0x10u);
+        (void) i2c_tx(t, kTwcr, kTwsr, kTwdr, static_cast<uint8_t>((0x50u << 1u) | 1u));
+        CHECK_EQ(i2c_rx(t, kTwcr, kTwdr, true), 0xABu);
+        CHECK_EQ(i2c_rx(t, kTwcr, kTwdr, false), 0xCDu);
+        i2c_stop(t, kTwcr);
+
+        // BH1750 lux * 1.2 big-endian
+        bh.set_lux(1000.0f);
+        CHECK_EQ(i2c_start(t, kTwcr, kTwsr), 0x08u);
+        (void) i2c_tx(t, kTwcr, kTwsr, kTwdr, static_cast<uint8_t>((0x23u << 1u) | 1u));
+        CHECK_EQ(i2c_rx(t, kTwcr, kTwdr, true), 0x04u);
+        CHECK_EQ(i2c_rx(t, kTwcr, kTwdr, false), 0xB0u); // 1200
+        i2c_stop(t, kTwcr);
+
+        mcu.detach_i2c_device(&rtc);
+        mcu.detach_i2c_device(&lcd);
+        mcu.detach_i2c_device(&eep);
+        mcu.detach_i2c_device(&bh);
+    }
+
+    // 4. Internal veeprom via AVR CPU instructions (ATmega328PB & ATmega32) + ATmega32 TWI
+    {
+        atmega32 mcu(McuModel::ATmega328PB);
+        mcu.init();
+        std::vector<uint8_t> bin;
+        // Addr 0x0105, write 0x5A with EEMPE then EEPE
+        emit16(bin, op_ldi(16, 0x01u)); emit16(bin, op_out(0x22u, 16));
+        emit16(bin, op_ldi(16, 0x05u)); emit16(bin, op_out(0x21u, 16));
+        emit16(bin, op_ldi(16, 0x5Au)); emit16(bin, op_out(0x20u, 16));
+        emit16(bin, op_ldi(16, 0x04u)); emit16(bin, op_out(0x1Fu, 16)); // EEMPE
+        emit16(bin, op_ldi(16, 0x02u)); emit16(bin, op_out(0x1Fu, 16)); // EEPE
+        // Attempt write 0x99 without EEMPE -> ignored
+        emit16(bin, op_ldi(16, 0x99u)); emit16(bin, op_out(0x20u, 16));
+        emit16(bin, op_ldi(16, 0x02u)); emit16(bin, op_out(0x1Fu, 16));
+        // Attempt write 0x99 with EEMPE|EEPE simultaneously -> ignored
+        emit16(bin, op_ldi(16, 0x06u)); emit16(bin, op_out(0x1Fu, 16));
+        // Read into r20
+        emit16(bin, op_ldi(16, 0x01u)); emit16(bin, op_out(0x1Fu, 16)); // EERE
+        emit16(bin, op_in(20, 0x20u));
+        // Write-only (EEPM=2 -> 0x20) with 0x0F -> 0x5A & 0x0F = 0x0A into r21
+        emit16(bin, op_ldi(16, 0x0Fu)); emit16(bin, op_out(0x20u, 16));
+        emit16(bin, op_ldi(16, 0x24u)); emit16(bin, op_out(0x1Fu, 16));
+        emit16(bin, op_ldi(16, 0x22u)); emit16(bin, op_out(0x1Fu, 16));
+        emit16(bin, op_ldi(16, 0x01u)); emit16(bin, op_out(0x1Fu, 16));
+        emit16(bin, op_in(21, 0x20u));
+        // Erase-only (EEPM=1 -> 0x10) -> 0xFF into r22
+        emit16(bin, op_ldi(16, 0x14u)); emit16(bin, op_out(0x1Fu, 16));
+        emit16(bin, op_ldi(16, 0x12u)); emit16(bin, op_out(0x1Fu, 16));
+        emit16(bin, op_ldi(16, 0x01u)); emit16(bin, op_out(0x1Fu, 16));
+        emit16(bin, op_in(22, 0x20u));
+        emit16(bin, op_rjmp(-1));
+        mcu.flash_bytes(bin.data(), bin.size());
+        for (int i = 0; i < 64; ++i) mcu.step();
+        CHECK_EQ(mcu.cpu()->get_reg(20), 0x5Au);
+        CHECK_EQ(mcu.cpu()->get_reg(21), 0x0Au);
+        CHECK_EQ(mcu.cpu()->get_reg(22), 0xFFu);
+
+        // Persistence across MCU reset
+        mcu.eeprom()->write_byte(0x0042u, 0xC3u);
+        mcu.reset();
+        CHECK_EQ(mcu.eeprom()->read_byte(0x0042u), 0xC3u);
+
+        // ATmega32 EEPROM (0x1C..0x1F) + TWI (0x01/0x03/0x36)
+        atmega32 m32(McuModel::ATmega32);
+        m32.init();
+        CHECK(m32.eeprom() != nullptr);
+        CHECK(m32.twi() != nullptr);
+        std::vector<uint8_t> b32;
+        emit16(b32, op_ldi(16, 0x00u)); emit16(b32, op_out(0x1Fu, 16));
+        emit16(b32, op_ldi(16, 0x10u)); emit16(b32, op_out(0x1Eu, 16));
+        emit16(b32, op_ldi(16, 0x7Eu)); emit16(b32, op_out(0x1Du, 16));
+        emit16(b32, op_ldi(16, 0x04u)); emit16(b32, op_out(0x1Cu, 16));
+        emit16(b32, op_ldi(16, 0x02u)); emit16(b32, op_out(0x1Cu, 16));
+        emit16(b32, op_rjmp(-1));
+        m32.flash_bytes(b32.data(), b32.size());
+        for (int i = 0; i < 16; ++i) m32.step();
+        CHECK_EQ(m32.eeprom()->read_byte(0x10u), 0x7Eu);
+        m32.reset();
+        CHECK_EQ(m32.eeprom()->read_byte(0x10u), 0x7Eu);
+
+        atmegavm::Bh1750Device bh32(0x23u);
+        m32.attach_i2c_device(&bh32);
+        CHECK_EQ(i2c_start(m32.twi(), 0x36, 0x01), 0x08u);
+        CHECK_EQ(i2c_tx(m32.twi(), 0x36, 0x01, 0x03, static_cast<uint8_t>((0x23u << 1u) | 1u)), 0x40u);
+        CHECK_EQ(i2c_rx(m32.twi(), 0x36, 0x03, true), 0x02u);
+        CHECK_EQ(i2c_rx(m32.twi(), 0x36, 0x03, false), 0x1Cu); // 450 * 1.2 = 540
+        i2c_stop(m32.twi(), 0x36);
+        m32.detach_i2c_device(&bh32);
+    }
+
+    // 5. .board JSON parsing, preset 7, SpicboardUi slider propagation & set_mcu_model survival
+    {
+        const std::string json = R"({
+            "name": "I2C Custom",
+            "mcu": "atmega328p",
+            "components": [
+                { "type": "oled", "addr": "0x3D", "rotate_180": true },
+                { "type": "lcd2004", "addr": "0x3F", "blue": true },
+                { "type": "bme280", "addr": "0x76", "temp_c": 30.5, "pressure_hpa": 1005.0, "humidity_pct": 55.0 },
+                { "type": "bmp280", "addr": "0x77" },
+                { "type": "bh1750", "addr": "0x01", "lux": 800 },
+                { "type": "ds3231", "addr": 104 },
+                { "type": "at24c", "addr": "0x51", "size": 8192 }
+            ]
+        })";
+        atmegavm::BoardConfig cfg;
+        std::string err;
+        CHECK(atmegavm::load_board_config_from_string(json, cfg, err));
+        CHECK(cfg.has_oled && cfg.oled_addr == 0x3Du && cfg.oled_rotate_180);
+        CHECK_EQ(cfg.lcds.size(), 1u);
+        CHECK(cfg.lcds[0].addr == 0x3Fu && cfg.lcds[0].cols == 20 && cfg.lcds[0].rows == 4 && cfg.lcds[0].blue);
+        CHECK_EQ(cfg.i2c_devices.size(), 5u);
+        CHECK(cfg.i2c_devices[2].addr == 0x23u); // reserved 0x01 falls back to default 0x23
+        CHECK(cfg.i2c_devices[3].addr == 0x68u);
+        CHECK_EQ(cfg.i2c_devices[4].size_bytes, 8192u);
+
+        atmegavm::BoardConfig lab_file, lab_preset;
+        CHECK(atmegavm::load_board_config_from_file("boards/arduino_uno_i2c.board", lab_file, err));
+        CHECK(atmegavm::load_board_preset_or_file("uno_i2c", lab_preset, err));
+        CHECK_EQ(lab_file.leds.size(), 5u);
+        CHECK_EQ(lab_file.lcds.size(), 1u);
+        CHECK_EQ(lab_file.i2c_devices.size(), 4u);
+        CHECK(lab_file.has_oled && lab_preset.name == "Arduino I2C Lab");
+
+        SpicboardUi ui;
+        CHECK(ui.load_board_spec("uno_i2c"));
+        CHECK_EQ(ui.lcd_count(), 1u);
+        CHECK_EQ(ui.i2c_device_count(), 6u); // 23, 27, 3C, 50, 68, 76
+        CHECK_EQ(ui.analog_count(), 3u);     // TEMP, HUM, LUX
+        ui.set_i2c_trace(true);
+        ui.set_analog_pct(0, 100); // TEMP -> 50.0 C (adc_T = 320000 + 256000 = 576000)
+        ui.set_analog_pct(2, 50);  // LUX  -> 5000 lx (raw = 6000 = 0x1770)
+
+        vtwi *t = ui.mcu()->twi();
+        CHECK_EQ(i2c_start(t, 0x9C, 0x99), 0x08u);
+        CHECK_EQ(i2c_tx(t, 0x9C, 0x99, 0x9B, static_cast<uint8_t>((0x23u << 1u) | 1u)), 0x40u);
+        uint16_t bh_raw = static_cast<uint16_t>((i2c_rx(t, 0x9C, 0x9B, true) << 8u) | i2c_rx(t, 0x9C, 0x9B, false));
+        i2c_stop(t, 0x9C);
+        CHECK_EQ(bh_raw, 6000u);
+        CHECK(ui.usart_log().find("[I2C]") != std::string::npos);
+
+        // Verify BME280 temp updated and survives set_mcu_model -> ATmega32 re-attach (at default/attached)
+        ui.force_render();
+        ui.set_mcu_model(McuModel::ATmega32);
+        CHECK_EQ(ui.lcd_count(), 1u);
+        CHECK_EQ(ui.i2c_device_count(), 6u);
+        CHECK_EQ(i2c_start(ui.mcu()->twi(), 0x36, 0x01), 0x08u);
+        CHECK_EQ(i2c_tx(ui.mcu()->twi(), 0x36, 0x01, 0x03, static_cast<uint8_t>(0x76u << 1u)), 0x18u);
+        CHECK_EQ(i2c_tx(ui.mcu()->twi(), 0x36, 0x01, 0x03, 0xD0u), 0x28u);
+        CHECK_EQ(i2c_start(ui.mcu()->twi(), 0x36, 0x01), 0x10u);
+        CHECK_EQ(i2c_tx(ui.mcu()->twi(), 0x36, 0x01, 0x03, static_cast<uint8_t>((0x76u << 1u) | 1u)), 0x40u);
+        CHECK_EQ(i2c_rx(ui.mcu()->twi(), 0x36, 0x03, false), 0x60u);
+        i2c_stop(ui.mcu()->twi(), 0x36);
+
+        ui.select_board_preset(0);
+        CHECK_EQ(ui.i2c_device_count(), 0u);
+        CHECK_EQ(ui.lcd_count(), 0u);
+    }
+}
+
+void test_mcp_and_settings() {
+    using atmegavm::Json;
+    using atmegavm::McpServer;
+
+    // 1. JSON round-trip, \uXXXX escapes, base64, hex
+    {
+        std::string err;
+        Json j;
+        CHECK(Json::parse("{\"a\":-42,\"b\":true,\"c\":null,\"d\":\"hi\\n\\u0041\",\"e\":[1,2.5,{}]}", j, err));
+        CHECK_EQ(j.get_i64("a"), -42);
+        CHECK(j.get_bool("b"));
+        CHECK(j.get("c") && j.get("c")->is_null());
+        CHECK(j.get_str("d") == "hi\nA");
+        Json j2;
+        CHECK(Json::parse(j.dump(), j2, err));
+        CHECK(j2.get_str("d") == "hi\nA");
+        CHECK(!Json::parse("{bad", j2, err));
+
+        const std::vector<uint8_t> raw = {0x00u, 0x01u, 0x7Fu, 0x80u, 0xFFu};
+        std::vector<uint8_t> dec;
+        CHECK(atmegavm::base64_decode(atmegavm::base64_encode(raw.data(), raw.size()), dec));
+        CHECK(dec == raw);
+        CHECK(atmegavm::hex_decode("0x00 01:7f,80ff", dec));
+        CHECK(dec == raw);
+        CHECK(!atmegavm::hex_decode("abc", dec));
+    }
+
+    // 2. PNG encoder structure & 7-segment decoder
+    {
+        std::vector<uint32_t> fb(64u * 32u, 0x00112233u);
+        for (int x = 10; x < 30; ++x) fb[5u * 64u + static_cast<size_t>(x)] = 0x00FF8800u;
+        std::vector<uint8_t> png;
+        CHECK(atmegavm::encode_png_rgb24(fb.data(), 64, 32, 0, 0, 64, 32, 1, png));
+        CHECK(png.size() > 33u);
+        CHECK(png[0] == 137u && png[1] == 'P' && png[2] == 'N' && png[3] == 'G');
+        CHECK(png[12] == 'I' && png[13] == 'H' && png[14] == 'D' && png[15] == 'R');
+        CHECK_EQ(png[19], 64u);
+        CHECK_EQ(png[23], 32u);
+        CHECK(png[png.size() - 8u] == 'I' && png[png.size() - 7u] == 'E' &&
+              png[png.size() - 6u] == 'N' && png[png.size() - 5u] == 'D');
+
+        CHECK_EQ(McpServer::decode_seg7_mask(0x3Fu), '0');
+        CHECK_EQ(McpServer::decode_seg7_mask(0x66u), '4');
+        CHECK_EQ(McpServer::decode_seg7_mask(0x5Bu), '2');
+        CHECK_EQ(McpServer::decode_seg7_mask(0x79u), 'E');
+        CHECK_EQ(McpServer::decode_seg7_mask(0x40u), '-');
+        CHECK_EQ(McpServer::decode_seg7_mask(0x00u), ' ');
+    }
+
+    // 3. DNS-rebinding Host/Origin validators
+    {
+        CHECK(McpServer::is_allowed_host("127.0.0.1:7742", 7742u));
+        CHECK(McpServer::is_allowed_host("localhost:7742", 7742u));
+        CHECK(McpServer::is_allowed_host("127.0.0.1", 7742u));
+        CHECK(!McpServer::is_allowed_host("127.0.0.1:9999", 7742u));
+        CHECK(!McpServer::is_allowed_host("evil.com", 7742u));
+        CHECK(!McpServer::is_allowed_host("localhost.evil.com:7742", 7742u));
+
+        CHECK(McpServer::is_allowed_origin(""));
+        CHECK(McpServer::is_allowed_origin("http://127.0.0.1:3000"));
+        CHECK(McpServer::is_allowed_origin("http://localhost:8080/app"));
+        CHECK(!McpServer::is_allowed_origin("http://localhost.evil.com"));
+        CHECK(!McpServer::is_allowed_origin("https://evil.com"));
+        CHECK(!McpServer::is_allowed_origin("null"));
+    }
+
+    // 4. AppSettings save/load round-trip
+    {
+        const std::string spath = "atmegavm_test_settings.tmp.cfg";
+        atmegavm::AppSettings ws, rs;
+        ws.mcp_enabled = true;
+        ws.mcp_port = 8123u;
+        ws.arduino_tcp_enabled = true;
+        ws.arduino_tcp_port = 4123u;
+        ws.adc_noise_lsb = 4u;
+        ws.auto_reload = false;
+        ws.i2c_trace = true;
+        ws.oled_rotate_180 = true;
+        std::string err;
+        CHECK(atmegavm::save_app_settings(spath, ws, err));
+        CHECK(atmegavm::load_app_settings(spath, rs, err));
+        CHECK(rs.mcp_enabled && rs.mcp_port == 8123u);
+        CHECK(rs.arduino_tcp_enabled && rs.arduino_tcp_port == 4123u);
+        CHECK_EQ(rs.adc_noise_lsb, 4u);
+        CHECK(!rs.auto_reload && rs.i2c_trace && rs.oled_rotate_180);
+        std::remove(spath.c_str());
+    }
+
+    // 5. MCP JSON-RPC dispatch (initialize, tools/list, load_firmware, step, regs, memory, seg7, sensor, screenshot, i2c)
+    {
+        SpicboardUi ui;
+        McpServer mcp(&ui);
+        auto call_rpc = [&](const Json &req) -> Json {
+            std::string rep;
+            bool notif = false;
+            CHECK(mcp.handle_jsonrpc(req.dump(), rep, notif));
+            CHECK(!notif);
+            Json out;
+            std::string err;
+            CHECK(Json::parse(rep, out, err));
+            return out;
+        };
+        auto call_tool = [&](const char *name, Json args) -> Json {
+            Json req = Json::object()
+                .set("jsonrpc", "2.0")
+                .set("id", Json::integer(1))
+                .set("method", "tools/call")
+                .set("params", Json::object().set("name", name).set("arguments", std::move(args)));
+            Json r = call_rpc(req);
+            CHECK(r.get("result") != nullptr);
+            return *r.get("result");
+        };
+
+        Json init = call_rpc(Json::object().set("jsonrpc", "2.0").set("id", Json::integer(1))
+                                 .set("method", "initialize")
+                                 .set("params", Json::object().set("protocolVersion", "2025-03-26")));
+        CHECK(init.get("result")->get_str("protocolVersion") == "2025-03-26");
+
+        std::string nrep;
+        bool notif = false;
+        CHECK(mcp.handle_jsonrpc("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", nrep, notif));
+        CHECK(notif && nrep.empty());
+
+        Json tl = call_rpc(Json::object().set("jsonrpc", "2.0").set("id", Json::integer(2)).set("method", "tools/list"));
+        const Json *tools = tl.get("result")->get("tools");
+        CHECK(tools && tools->is_array());
+        CHECK_EQ(tools->arr.size(), 24u);
+        auto check_schema = [](auto &self, const Json &node) -> void {
+            CHECK(node.is_object());
+            const std::string t = node.get_str("type");
+            if (t == "array") {
+                const Json *items = node.get("items");
+                CHECK(items && items->is_object());
+                if (items && items->is_object()) self(self, *items);
+            } else if (t == "object") {
+                const Json *props = node.get("properties");
+                CHECK(props && props->is_object());
+                if (props && props->is_object()) {
+                    for (const auto &kv : props->obj) {
+                        self(self, kv.second);
+                    }
+                }
+            }
+        };
+        bool checked_write_memory = false;
+        bool checked_screenshot = false;
+        for (const Json &tool : tools->arr) {
+            const Json *schema = tool.get("inputSchema");
+            CHECK(schema && schema->is_object() && schema->get_str("type") == "object");
+            if (schema && schema->is_object()) check_schema(check_schema, *schema);
+            const std::string tname = tool.get_str("name");
+            if (tname == "write_memory") {
+                const Json *bytes = schema->get("properties")->get("bytes");
+                CHECK(bytes && bytes->get_str("type") == "array");
+                CHECK(bytes && bytes->get("items") && bytes->get("items")->get_str("type") == "integer");
+                CHECK(bytes && bytes->get("items") && bytes->get("items")->get_str("description") == "Byte 0..255");
+                checked_write_memory = true;
+            } else if (tname == "screenshot") {
+                const Json *rect = schema->get("properties")->get("rect");
+                CHECK(rect && rect->get_str("type") == "object");
+                const Json *rprops = rect ? rect->get("properties") : nullptr;
+                CHECK(rprops && rprops->is_object());
+                if (rprops && rprops->is_object()) {
+                    for (const char *k : {"x", "y", "w", "h"}) {
+                        CHECK(rprops->get(k) && rprops->get(k)->get_str("type") == "integer");
+                    }
+                }
+                checked_screenshot = true;
+            }
+        }
+        CHECK(checked_write_memory && checked_screenshot);
+
+        // Load Breadboard XL + display '4' on static CC 7-seg D3 (PA7 enable, PB=0x66) and light C0 LED (PC0)
+        CHECK(!call_tool("set_board", Json::object().set("spec", "breadboard")).get_bool("isError"));
+        std::vector<uint8_t> bin;
+        emit16(bin, op_ldi(16, 0xFFu)); emit16(bin, op_out(portx::DDRB, 16));
+        emit16(bin, op_ldi(16, 0x66u)); emit16(bin, op_out(portx::PORTB, 16)); // '4'
+        emit16(bin, op_ldi(16, 0x80u)); emit16(bin, op_out(portx::DDRA, 16));
+        emit16(bin, op_ldi(16, 0x80u)); emit16(bin, op_out(portx::PORTA, 16)); // D3 enable
+        emit16(bin, op_ldi(16, 0x01u)); emit16(bin, op_out(portx::DDRC, 16));
+        emit16(bin, op_ldi(16, 0x01u)); emit16(bin, op_out(portx::PORTC, 16)); // LED C0
+        emit16(bin, op_ldi(17, 0x42u));
+        emit16(bin, op_rjmp(-1));
+        CHECK(!call_tool("load_firmware", Json::object()
+                             .set("base64", atmegavm::base64_encode(bin.data(), bin.size()))
+                             .set("format", "bin")
+                             .set("pause", Json::boolean(true))).get_bool("isError"));
+        CHECK(!call_tool("step", Json::object().set("count", Json::integer(128)).set("jit", Json::boolean(false))).get_bool("isError"));
+
+        Json regs = *call_tool("get_registers", Json::object()).get("structuredContent");
+        CHECK_EQ(regs.get("regs")->arr[17].i, 0x42);
+
+        CHECK(!call_tool("set_register", Json::object().set("name", "r18").set("value", Json::integer(0x99))).get_bool("isError"));
+        regs = *call_tool("get_registers", Json::object()).get("structuredContent");
+        CHECK_EQ(regs.get("regs")->arr[18].i, 0x99);
+
+        CHECK(!call_tool("write_memory", Json::object().set("space", "eeprom").set("address", Json::integer(10)).set("hex", "cafe")).get_bool("isError"));
+        Json mem = *call_tool("read_memory", Json::object().set("space", "eeprom").set("address", Json::integer(10)).set("length", Json::integer(2))).get("structuredContent");
+        CHECK(mem.get_str("hex") == "cafe");
+
+        Json seg = *call_tool("get_seg7", Json::object()).get("structuredContent");
+        CHECK(seg.get_str("text") == "4   ");
+        Json leds = *call_tool("get_leds", Json::object()).get("structuredContent");
+        CHECK(leds.get("leds")->arr[0].get_bool("lit"));
+        CHECK(!leds.get("leds")->arr[1].get_bool("lit"));
+
+        // Cropped seg7 screenshot returns valid PNG image content
+        Json shot = call_tool("screenshot", Json::object().set("region", "seg7"));
+        CHECK(!shot.get_bool("isError"));
+        CHECK_EQ(shot.get("content")->arr.size(), 2u);
+        CHECK(shot.get("content")->arr[1].get_str("type") == "image");
+        CHECK(shot.get("content")->arr[1].get_str("mimeType") == "image/png");
+        std::vector<uint8_t> spng;
+        CHECK(atmegavm::base64_decode(shot.get("content")->arr[1].get_str("data"), spng));
+        CHECK(spng.size() > 64u && spng[0] == 137u && spng[1] == 'P');
+
+        // Switch to Arduino I2C Lab, set BME280 sensor, probe chip ID via i2c_transfer
+        CHECK(!call_tool("set_board", Json::object().set("spec", "uno_i2c")).get_bool("isError"));
+        CHECK(!call_tool("set_sensor", Json::object().set("type", "bme280").set("temp_c", Json::number(31.5)).set("humidity_pct", Json::number(72.0))).get_bool("isError"));
+        Json xfer = *call_tool("i2c_transfer", Json::object().set("addr", Json::integer(0x76)).set("write_hex", "d0").set("read_len", Json::integer(1))).get("structuredContent");
+        CHECK(xfer.get_bool("ack") && xfer.get_str("read_hex") == "60");
+
+        // Button & GPIO & resource read
+        CHECK(!call_tool("set_board", Json::object().set("spec", "uno")).get_bool("isError"));
+        Json bt = *call_tool("set_button", Json::object().set("label", "BTN D2").set("pressed", Json::boolean(true))).get("structuredContent");
+        CHECK(bt.get_bool("pressed"));
+        Json res_r = call_rpc(Json::object().set("jsonrpc", "2.0").set("id", Json::integer(9))
+                                  .set("method", "resources/read")
+                                  .set("params", Json::object().set("uri", "atmegavm://state")));
+        CHECK(res_r.get("result")->get("contents")->arr[0].get_str("mimeType") == "application/json");
+    }
+
+    // 6. Real loopback TCP HTTP test (200 OK on /health & /mcp, 403 on evil Host & Origin)
+    {
+        SpicboardUi ui;
+        McpServer mcp(&ui);
+        std::string err;
+        CHECK(mcp.start(0u, err));
+        CHECK(mcp.is_listening() && mcp.bound_port() > 0u);
+
+        auto http_raw = [&](const std::string &req) -> std::string {
+#ifdef _WIN32
+            SOCKET cs = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (cs == INVALID_SOCKET) return {};
+#else
+            int cs = ::socket(AF_INET, SOCK_STREAM, 0);
+            if (cs < 0) return {};
+#endif
+            sockaddr_in dst{};
+            dst.sin_family = AF_INET;
+            dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            dst.sin_port = htons(mcp.bound_port());
+            if (::connect(cs, reinterpret_cast<const sockaddr *>(&dst), sizeof(dst)) != 0) {
+#ifdef _WIN32
+                closesocket(cs);
+#else
+                ::close(cs);
+#endif
+                return {};
+            }
+            ::send(cs, req.data(), static_cast<int>(req.size()), 0);
+            std::string resp;
+            char buf[2048];
+            for (int i = 0; i < 60; ++i) {
+                mcp.poll(i * 5);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                mcp.poll(i * 5 + 1);
+                fd_set rfds; FD_ZERO(&rfds); FD_SET(cs, &rfds);
+                timeval tv{0, 2000};
+                if (::select(static_cast<int>(cs) + 1, &rfds, nullptr, nullptr, &tv) > 0) {
+                    int n = static_cast<int>(::recv(cs, buf, sizeof(buf), 0));
+                    if (n > 0) resp.append(buf, static_cast<size_t>(n));
+                    else break;
+                }
+            }
+#ifdef _WIN32
+            closesocket(cs);
+#else
+            ::close(cs);
+#endif
+            return resp;
+        };
+
+        const std::string hp = "127.0.0.1:" + std::to_string(mcp.bound_port());
+        std::string r_health = http_raw("GET /health HTTP/1.1\r\nHost: " + hp + "\r\n\r\n");
+        CHECK(r_health.find("HTTP/1.1 200 OK") == 0u);
+        CHECK(r_health.find("\"loopback_only\":true") != std::string::npos);
+
+        std::string r_evil_host = http_raw("GET /health HTTP/1.1\r\nHost: evil.example\r\n\r\n");
+        CHECK(r_evil_host.find("HTTP/1.1 403 Forbidden") == 0u);
+
+        std::string r_evil_orig = http_raw("POST /mcp HTTP/1.1\r\nHost: " + hp + "\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\n\r\n{}");
+        CHECK(r_evil_orig.find("HTTP/1.1 403 Forbidden") == 0u);
+
+        std::string ping_body = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}";
+        std::string r_ping = http_raw("POST /mcp HTTP/1.1\r\nHost: " + hp + "\r\nContent-Type: application/json\r\nContent-Length: " +
+                                      std::to_string(ping_body.size()) + "\r\n\r\n" + ping_body);
+        CHECK(r_ping.find("HTTP/1.1 200 OK") == 0u);
+        CHECK(r_ping.find("\"id\":7") != std::string::npos);
+        CHECK_EQ(mcp.request_count(), 1u);
+
+        // Settings panel UI interaction (open, edit MCP port, apply, Escape closes)
+        bool got_en = false; uint16_t got_port = 0;
+        ui.set_on_apply_mcp([&](bool en, uint16_t p) {
+            got_en = en; got_port = p;
+            SpicboardUi::McpUiStatus st; st.enabled = en; st.listening = en; st.port = p;
+            ui.set_mcp_status(st);
+        });
+        ui.set_settings_open(true);
+        CHECK(ui.settings_open());
+        ui.handle_event({UiEvent::Type::MouseDown, 480, 194, 0}); // focus MCP port field
+        for (int i = 0; i < 4; ++i) ui.handle_event({UiEvent::Type::KeyDown, 0, 0, UiEvent::kKeyBackspace});
+        for (char c : std::string("9001")) ui.handle_event({UiEvent::Type::KeyDown, 0, 0, c});
+        ui.handle_event({UiEvent::Type::KeyDown, 0, 0, UiEvent::kKeyEnter});
+        CHECK_EQ(got_port, 9001u);
+        ui.handle_event({UiEvent::Type::MouseDown, 470, 160, 0}); // toggle MCP: ON
+        CHECK(got_en && got_port == 9001u);
+        ui.force_render();
+        CHECK(ui.handle_escape());
+        CHECK(!ui.settings_open());
+        CHECK(!ui.handle_escape());
+        mcp.stop();
+    }
+
+    // 7. Regression: Arduino HardwareSerial::write() + flush() clears stale TXC0 right after UDR0 write
+    {
+        atmega32 mcu(McuModel::ATmega328PB);
+        mcu.init();
+        std::string out;
+        mcu.set_tx_callback([&](uint8_t c) { out.push_back(static_cast<char>(c)); });
+        std::vector<uint8_t> bin;
+        emit16(bin, op_ldi(16, 'A'));  emit_sts(bin, 0x00C6u, 16); // UDR0 = 'A'
+        emit_lds(bin, 16, 0x00C0u);                                 // r16 = UCSR0A
+        emit16(bin, op_andi(16, 0x03u));
+        emit16(bin, op_ori(16, 0x40u)); emit_sts(bin, 0x00C0u, 16); // W1C TXC0 immediately after write
+        emit16(bin, op_rjmp(-1));
+        mcu.flash_bytes(bin.data(), bin.size());
+        mcu.run_cycles(200u, vjit::is_supported());
+        uint16_t ucsra = 0;
+        mcu.usart()->in(0xA0, &ucsra);
+        CHECK(out == "A");
+        CHECK((ucsra & 0x40u) != 0u); // Deferred TXC0 must assert after shift-out completes
+        mcu.usart()->out(0xA0, 0x40u); // Subsequent W1C clears it permanently when idle
+        mcu.usart()->in(0xA0, &ucsra);
+        CHECK((ucsra & 0x40u) == 0u);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2276,6 +3353,9 @@ int main() {
     test_timers_irqs_sleep_and_sei_delay();
     test_spi_twi_oled_usart_adc_vcd_and_v3_ui();
     test_security_and_hardening();
+    test_arduino_uno_pwm_autoreload_and_stk500();
+    test_i2c_peripherals_and_eeprom();
+    test_mcp_and_settings();
 
     printf("atmegavm_tests: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;

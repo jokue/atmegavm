@@ -1,4 +1,5 @@
 #include "spicboard_ui.h"
+#include "arduino_link.h"
 #include "firmware_loader.h"
 #include "path_util.h"
 
@@ -6,7 +7,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <sstream>
@@ -767,8 +770,9 @@ SpicboardUi::SpicboardUi() : fb_(static_cast<size_t>(kWidth) * kHeight, kBgColor
     rc_btn_demo_[1] = {174, 44, 176, 24};
     rc_btn_demo_[2] = {356, 44, 148, 24};
     rc_btn_demo_[3] = {510, 44, 160, 24};
-    rc_btn_noise_   = {684, 44, 100, 24};
-    rc_btn_vcd_     = {790, 44, 88,  24};
+    rc_btn_noise_    = {684, 44, 84,  24};
+    rc_btn_vcd_      = {774, 44, 72,  24};
+    rc_btn_settings_ = {852, 44, 86,  24};
 
     // USART Clear button
     rc_btn_clear_ = {608, 562, 52, 20};
@@ -788,6 +792,8 @@ SpicboardUi::SpicboardUi() : fb_(static_cast<size_t>(kWidth) * kHeight, kBgColor
 }
 
 SpicboardUi::~SpicboardUi() {
+    set_arduino_link(nullptr);
+    if (mcu_) mcu_->set_i2c_trace_callback(nullptr);
     detach_board_components();
     clear_all_gpio_injects();
     mcu_.reset();
@@ -824,10 +830,13 @@ void SpicboardUi::create_mcu_and_nets() {
     mcu_->init();
 
     mcu_->set_tx_callback([this](uint8_t ch) {
+        if (arduino_link_) arduino_link_->send_mcu_tx(ch);
         if (ch == '\r') return;
         usart_log_.push_back(static_cast<char>(ch));
         if (usart_log_.size() > 8192u) {
-            usart_log_.erase(0, usart_log_.size() - 4096u);
+            const size_t drop = usart_log_.size() - 4096u;
+            usart_log_.erase(0, drop);
+            usart_log_base_offset_ += drop;
         }
     });
 }
@@ -861,11 +870,20 @@ void SpicboardUi::detach_board_components() {
     for (const uint8_t &tok : board_token_pool_) {
         disconnect_all(&tok);
     }
+    if (mcu_) {
+        for (const auto &dev : owned_i2c_) {
+            mcu_->detach_i2c_device(dev.get());
+        }
+    }
     board_token_pool_.clear();
     leds_.clear();
     buttons_.clear();
     seg7s_.clear();
     analogs_.clear();
+    lcds_.clear();
+    i2c_addrs_.clear();
+    i2c_strip_rc_ = {0, 0, 0, 0};
+    owned_i2c_.clear();
     dragging_analog_ = -1;
     held_button_idx_ = -1;
 }
@@ -942,14 +960,108 @@ void SpicboardUi::attach_board_components() {
         }
     }
 
-    // 4. Analog Potentiometers / Sensors (PA0..PA7)
+    // 4. Analog Potentiometers / Sensors (PA0..PA7 / PC0..PC5)
     analogs_.resize(board_cfg_.analogs.size());
     for (size_t i = 0; i < board_cfg_.analogs.size(); ++i) {
+        analogs_[i].kind = AnalogRuntime::Kind::AnalogPin;
         analogs_[i].spec = board_cfg_.analogs[i];
         analogs_[i].value_pct = std::clamp(analogs_[i].spec.initial_pct, 0, 100);
         analogs_[i].owner_token = alloc_board_token();
         drive_analog(i);
     }
+
+    // 5. I2C Peripherals (OLED address, PCF8574 character LCDs, BME280/BMP280, BH1750, DS3231, AT24C)
+    if (mcu_) {
+        mcu_->oled().set_address(board_cfg_.oled_addr);
+    }
+    auto pct_from_range = [](float v, float lo, float hi) -> int {
+        if (hi <= lo) return 0;
+        return std::clamp(static_cast<int>(std::lround((v - lo) * 100.0f / (hi - lo))), 0, 100);
+    };
+    for (const auto &ls : board_cfg_.lcds) {
+        auto dev = std::make_unique<atmegavm::Pcf8574LcdDevice>(ls.addr, ls.cols, ls.rows);
+        atmegavm::Pcf8574LcdDevice *raw = dev.get();
+        if (mcu_) mcu_->attach_i2c_device(raw);
+        owned_i2c_.push_back(std::move(dev));
+        LcdRuntime rt;
+        rt.spec = ls;
+        rt.dev = raw;
+        lcds_.push_back(rt);
+        i2c_addrs_.push_back(raw->address_7bit());
+    }
+    for (const auto &ds : board_cfg_.i2c_devices) {
+        switch (ds.kind) {
+            case atmegavm::I2cDeviceSpec::Kind::Bme280:
+            case atmegavm::I2cDeviceSpec::Kind::Bmp280: {
+                const bool is_bmp = (ds.kind == atmegavm::I2cDeviceSpec::Kind::Bmp280);
+                auto dev = std::make_unique<atmegavm::Bme280Device>(ds.addr, is_bmp);
+                dev->set_temperature_c(ds.temp_c);
+                dev->set_pressure_hpa(ds.pressure_hpa);
+                dev->set_humidity_pct(ds.humidity_pct);
+                atmegavm::Bme280Device *raw = dev.get();
+                if (mcu_) mcu_->attach_i2c_device(raw);
+                owned_i2c_.push_back(std::move(dev));
+                i2c_addrs_.push_back(raw->address_7bit());
+
+                AnalogRuntime ts;
+                ts.kind = AnalogRuntime::Kind::BmeTemp;
+                ts.spec.label = "TEMP";
+                ts.min_val = -10.0f;
+                ts.max_val = 50.0f;
+                ts.bme = raw;
+                ts.value_pct = pct_from_range(raw->temperature_c(), ts.min_val, ts.max_val);
+                analogs_.push_back(ts);
+                if (!is_bmp) {
+                    AnalogRuntime hs;
+                    hs.kind = AnalogRuntime::Kind::BmeHum;
+                    hs.spec.label = "HUM";
+                    hs.min_val = 0.0f;
+                    hs.max_val = 100.0f;
+                    hs.bme = raw;
+                    hs.value_pct = pct_from_range(raw->humidity_pct(), hs.min_val, hs.max_val);
+                    analogs_.push_back(hs);
+                }
+                break;
+            }
+            case atmegavm::I2cDeviceSpec::Kind::Bh1750: {
+                auto dev = std::make_unique<atmegavm::Bh1750Device>(ds.addr);
+                dev->set_lux(ds.lux);
+                atmegavm::Bh1750Device *raw = dev.get();
+                if (mcu_) mcu_->attach_i2c_device(raw);
+                owned_i2c_.push_back(std::move(dev));
+                i2c_addrs_.push_back(raw->address_7bit());
+
+                AnalogRuntime ls_an;
+                ls_an.kind = AnalogRuntime::Kind::BhLux;
+                ls_an.spec.label = "LUX";
+                ls_an.min_val = 0.0f;
+                ls_an.max_val = 10000.0f;
+                ls_an.bh = raw;
+                ls_an.value_pct = pct_from_range(raw->lux(), ls_an.min_val, ls_an.max_val);
+                analogs_.push_back(ls_an);
+                break;
+            }
+            case atmegavm::I2cDeviceSpec::Kind::Ds3231: {
+                auto dev = std::make_unique<atmegavm::Ds3231Device>(ds.addr);
+                if (mcu_) mcu_->attach_i2c_device(dev.get());
+                i2c_addrs_.push_back(dev->address_7bit());
+                owned_i2c_.push_back(std::move(dev));
+                break;
+            }
+            case atmegavm::I2cDeviceSpec::Kind::At24c: {
+                auto dev = std::make_unique<atmegavm::At24cEepromDevice>(ds.addr, ds.size_bytes);
+                if (mcu_) mcu_->attach_i2c_device(dev.get());
+                i2c_addrs_.push_back(dev->address_7bit());
+                owned_i2c_.push_back(std::move(dev));
+                break;
+            }
+        }
+    }
+    if (!owned_i2c_.empty() && board_cfg_.has_oled && mcu_) {
+        i2c_addrs_.push_back(mcu_->oled().address_7bit());
+    }
+    std::sort(i2c_addrs_.begin(), i2c_addrs_.end());
+    i2c_addrs_.erase(std::unique(i2c_addrs_.begin(), i2c_addrs_.end()), i2c_addrs_.end());
 
     compute_board_layout();
 }
@@ -988,8 +1100,11 @@ void SpicboardUi::compute_board_layout() {
     bool has_seg  = !seg7s_.empty();
     bool has_btn  = !buttons_.empty();
     bool has_oled = board_cfg_.has_oled;
+    bool has_lcd  = !lcds_.empty();
+    bool has_i2c  = !i2c_addrs_.empty();
     oled_rc_ = {0, 0, 0, 0};
     rc_btn_oled_rot_ = {0, 0, 0, 0};
+    i2c_strip_rc_ = {0, 0, 0, 0};
 
     int an_x = kInnerX;
     int an_w = has_an ? (has_oled ? 138 : 196) : 0;
@@ -1024,13 +1139,55 @@ void SpicboardUi::compute_board_layout() {
     if (has_seg) {
         int count = static_cast<int>(seg7s_.size());
         int gap = (count <= 2) ? 14 : ((count <= 4) ? 6 : 4);
+        int seg_zone_h = (has_i2c && !has_lcd) ? std::max(60, zone_h - 40) : zone_h;
         int dw = std::min(68, std::max(24, (seg_w - (count - 1) * gap) / count));
-        int dh = std::min(126, std::max(60, std::min(zone_h - 4, static_cast<int>(dw * 1.85f))));
+        int dh = std::min(126, std::max(60, std::min(seg_zone_h - 4, static_cast<int>(dw * 1.85f))));
         int total_w = count * dw + (count - 1) * gap;
         int start_x = seg_x + std::max(0, (seg_w - total_w) / 2);
-        int start_y = cur_y + std::max(0, (zone_h - dh) / 2);
+        int start_y = cur_y + std::max(0, (seg_zone_h - dh) / 2);
         for (int i = 0; i < count; ++i) {
             seg7s_[i].rc = {start_x + i * (dw + gap), start_y, dw, dh};
+        }
+    }
+
+    // I2C Character LCDs & I2C bus address strip (middle column)
+    if (has_lcd || has_i2c) {
+        int lcd_top = cur_y;
+        int lcd_avail_h = zone_h;
+        if (has_seg && !seg7s_.empty()) {
+            lcd_top = seg7s_[0].rc.y + seg7s_[0].rc.h + 6;
+            lcd_avail_h = std::max(34, 386 - lcd_top);
+        }
+        int strip_h = has_i2c ? ((i2c_addrs_.size() > 6u) ? 46 : 34) : 0;
+        int strip_gap = (has_i2c && has_lcd) ? 12 : 0;
+        int total_h = strip_h + strip_gap;
+        std::vector<int> lws(lcds_.size(), 0);
+        std::vector<int> lhs(lcds_.size(), 0);
+        if (has_lcd) {
+            int count = static_cast<int>(lcds_.size());
+            int per_h = std::max(36, (lcd_avail_h - strip_h - strip_gap - (count - 1) * 6) / count);
+            total_h += (count - 1) * 6;
+            for (size_t i = 0; i < lcds_.size(); ++i) {
+                int cols = std::clamp(lcds_[i].spec.cols, 8, 20);
+                int rows = (lcds_[i].spec.rows >= 4) ? 4 : 2;
+                int sc = (cols * 12 + 14 <= seg_w && rows * 16 + 28 <= per_h) ? 2 : 1;
+                lws[i] = std::min(seg_w, cols * 6 * sc + 14);
+                lhs[i] = rows * 8 * sc + 28;
+                total_h += lhs[i];
+            }
+        }
+        int ly = lcd_top + std::max(0, (lcd_avail_h - total_h) / 2);
+        for (size_t i = 0; i < lcds_.size(); ++i) {
+            int lx = seg_x + std::max(0, (seg_w - lws[i]) / 2);
+            lcds_[i].rc = {lx, ly, lws[i], lhs[i]};
+            ly += lhs[i] + 6;
+        }
+        if (has_i2c) {
+            int sw = std::min(seg_w, 206);
+            int sx = seg_x + std::max(0, (seg_w - sw) / 2);
+            int sy = has_lcd ? (ly - 6 + strip_gap) : ly;
+            if (sy + strip_h > 388) sy = 388 - strip_h;
+            i2c_strip_rc_ = {sx, sy, sw, strip_h};
         }
     }
 
@@ -1058,6 +1215,7 @@ void SpicboardUi::apply_board_config(const atmegavm::BoardConfig &cfg, bool mark
         active_preset_ = -1;
         board_explicitly_set_ = true;
     }
+    detach_board_components();
     board_cfg_ = cfg;
     oled_rotate_180_ = cfg.oled_rotate_180;
     if (board_cfg_.has_mcu && mcu_ && mcu_->model() != board_cfg_.mcu) {
@@ -1066,6 +1224,7 @@ void SpicboardUi::apply_board_config(const atmegavm::BoardConfig &cfg, bool mark
             mcu_->flash_bytes(loaded_image_.data(), loaded_image_.size());
         }
     }
+    sync_arduino_signature();
     attach_board_components();
 }
 
@@ -1117,11 +1276,21 @@ bool SpicboardUi::load_board_spec(const std::string &spec) {
         select_board_preset(5);
         return true;
     }
+    if (low == "uno" || low == "arduino" || low == "arduino_uno" || low == "arduino-uno") {
+        board_explicitly_set_ = true;
+        select_board_preset(6);
+        return true;
+    }
+    if (low == "uno_i2c" || low == "uno-i2c" || low == "arduino_i2c" || low == "i2c" || low == "i2c_lab") {
+        board_explicitly_set_ = true;
+        select_board_preset(7);
+        return true;
+    }
     return load_board_file(spec);
 }
 
 void SpicboardUi::select_board_preset(int preset_index) {
-    constexpr int kNumPresets = 6;
+    constexpr int kNumPresets = 8;
     active_preset_ = ((preset_index % kNumPresets) + kNumPresets) % kNumPresets;
     switch (active_preset_) {
         case 0: apply_board_config(atmegavm::make_preset_spicboard()); break;
@@ -1130,11 +1299,13 @@ void SpicboardUi::select_board_preset(int preset_index) {
         case 3: apply_board_config(atmegavm::make_preset_spicboard_v3()); break;
         case 4: apply_board_config(atmegavm::make_preset_ampel()); break;
         case 5: apply_board_config(atmegavm::make_preset_coffee()); break;
+        case 6: apply_board_config(atmegavm::make_preset_arduino_uno()); break;
+        case 7: apply_board_config(atmegavm::make_preset_arduino_i2c_lab()); break;
     }
 }
 
 void SpicboardUi::cycle_board_preset() {
-    constexpr int kNumPresets = 6;
+    constexpr int kNumPresets = 8;
     int next = (active_preset_ < 0) ? 0 : ((active_preset_ + 1) % kNumPresets);
     board_explicitly_set_ = true;
     select_board_preset(next);
@@ -1148,8 +1319,18 @@ void SpicboardUi::reset_mcu() {
     }
     nreset_.drive(this, atmegavm::PinLevel::strong_high());
 
+    for (const auto &dev : owned_i2c_) {
+        if (auto *lcd = dynamic_cast<atmegavm::Pcf8574LcdDevice *>(dev.get())) lcd->reset();
+        else if (auto *bme = dynamic_cast<atmegavm::Bme280Device *>(dev.get())) bme->reset();
+        else if (auto *bh = dynamic_cast<atmegavm::Bh1750Device *>(dev.get())) bh->reset();
+        else if (auto *rtc = dynamic_cast<atmegavm::Ds3231Device *>(dev.get())) rtc->reset();
+        // At24cEepromDevice preserves stored bytes across MCU reset.
+    }
+
     // Re-apply external board inputs after reset
-    for (size_t i = 0; i < analogs_.size(); ++i) drive_analog(i);
+    for (size_t i = 0; i < analogs_.size(); ++i) {
+        if (analogs_[i].kind == AnalogRuntime::Kind::AnalogPin) drive_analog(i);
+    }
     for (size_t i = 0; i < buttons_.size(); ++i) drive_button(i, buttons_[i].pressed);
     for (int p = 0; p < 5; ++p) {
         for (int b = 0; b < 8; ++b) {
@@ -1174,11 +1355,33 @@ void SpicboardUi::reset_mcu() {
     last_tick_ns_ = 0;
 }
 
+void SpicboardUi::set_analog_pct(size_t idx, int pct) {
+    if (idx >= analogs_.size()) return;
+    analogs_[idx].value_pct = std::clamp(pct, 0, 100);
+    drive_analog(idx);
+    last_render_ns_ = 0;
+}
+
 void SpicboardUi::drive_analog(size_t idx) {
     if (idx >= analogs_.size()) return;
-    int16_t mv = static_cast<int16_t>((analogs_[idx].value_pct * 5000) / 100);
-    if (atmegavm::SignalNet *net = resolve_net(analogs_[idx].spec.pin)) {
-        net->drive(analogs_[idx].owner_token, atmegavm::PinLevel::analog_mv(mv));
+    AnalogRuntime &an = analogs_[idx];
+    const float t = static_cast<float>(an.value_pct) / 100.0f;
+    const float val = an.min_val + t * (an.max_val - an.min_val);
+    if (an.kind == AnalogRuntime::Kind::BmeTemp) {
+        if (an.bme) an.bme->set_temperature_c(val);
+        return;
+    }
+    if (an.kind == AnalogRuntime::Kind::BmeHum) {
+        if (an.bme) an.bme->set_humidity_pct(val);
+        return;
+    }
+    if (an.kind == AnalogRuntime::Kind::BhLux) {
+        if (an.bh) an.bh->set_lux(val);
+        return;
+    }
+    int16_t mv = static_cast<int16_t>((an.value_pct * 5000) / 100);
+    if (atmegavm::SignalNet *net = resolve_net(an.spec.pin)) {
+        net->drive(an.owner_token, atmegavm::PinLevel::analog_mv(mv));
     }
 }
 
@@ -1228,10 +1431,12 @@ bool SpicboardUi::load_binary_file(const std::string &path) {
         return false;
     }
     loaded_image_ = std::move(fw.flash);
+    loaded_file_path_ = path;
+    capture_watched_stamp();
     active_demo_ = -1;
     size_t slash = path.find_last_of("/\\");
     loaded_label_ = (slash == std::string::npos) ? path : path.substr(slash + 1);
-    usart_log_.clear();
+    clear_usart_log();
     usart_log_ += "[INFO] Loaded " + loaded_label_ + " (" + fw.format + ", " +
                   std::to_string(loaded_image_.size()) + " B";
     if (fw.has_detected_mcu) {
@@ -1253,12 +1458,19 @@ bool SpicboardUi::load_binary_file(const std::string &path) {
     }
     if (!loaded_sidecar && !board_explicitly_set_ && fw.has_detected_mcu &&
         fw.detected_mcu == McuModel::ATmega328PB) {
-        select_board_preset(3); // SPiCboard v3 (16 MHz + OLED + 74HC595)
+        if (to_lower_ascii(fw.device_name) == "atmega328p") {
+            select_board_preset(6); // Arduino Uno (ATmega328P @ 16 MHz)
+        } else {
+            select_board_preset(3); // SPiCboard v3 (16 MHz + OLED + 74HC595)
+        }
     } else if (!loaded_sidecar && !board_explicitly_set_ && fw.has_detected_mcu &&
                fw.detected_mcu == McuModel::ATmega32 && mcu_->is_328pb()) {
         select_board_preset(0); // SPiCboard v2 (ATmega32)
     } else if (fw.has_detected_mcu && mcu_->model() != fw.detected_mcu && !board_cfg_.has_mcu) {
+        detach_board_components();
         mcu_->set_model(fw.detected_mcu);
+        attach_board_components();
+        sync_arduino_signature();
     }
 
     if (mcu_->is_328pb() && vjit::is_supported()) {
@@ -1271,7 +1483,9 @@ bool SpicboardUi::load_binary_file(const std::string &path) {
 
 void SpicboardUi::load_builtin_demo(int demo_index) {
     active_demo_ = demo_index;
-    usart_log_.clear();
+    loaded_file_path_.clear();
+    has_watched_stamp_ = false;
+    clear_usart_log();
     if (demo_index == 0) {
         select_board_preset(0); // SPiCboard
         loaded_image_ = build_demo_spicboard();
@@ -1301,14 +1515,396 @@ void SpicboardUi::set_adc_noise(uint8_t lsb) {
     last_render_ns_ = 0;
 }
 
+void SpicboardUi::set_i2c_trace(bool enabled) {
+    i2c_trace_ = enabled;
+    if (!mcu_) return;
+    if (enabled) {
+        mcu_->set_i2c_trace_callback([this](const std::string &line) {
+            i2c_history_.push_back(line);
+            if (i2c_history_.size() > 128u) i2c_history_.pop_front();
+            append_log("[I2C] " + line + "\n");
+        });
+    } else {
+        mcu_->set_i2c_trace_callback(nullptr);
+    }
+    last_render_ns_ = 0;
+}
+
 void SpicboardUi::set_mcu_model(McuModel model) {
     if (!mcu_ || mcu_->model() == model) return;
+    detach_board_components();
     mcu_->set_model(model);
+    attach_board_components();
     if (!loaded_image_.empty()) {
         mcu_->flash_bytes(loaded_image_.data(), loaded_image_.size());
     }
+    sync_arduino_signature();
     reset_mcu();
     last_render_ns_ = 0;
+}
+
+void SpicboardUi::append_log(const std::string &msg) {
+    usart_log_ += msg;
+    if (usart_log_.size() > 8192u) {
+        const size_t drop = usart_log_.size() - 4096u;
+        usart_log_.erase(0, drop);
+        usart_log_base_offset_ += drop;
+    }
+}
+
+void SpicboardUi::clear_usart_log() {
+    usart_log_base_offset_ += usart_log_.size();
+    usart_log_.clear();
+}
+
+std::string SpicboardUi::usart_log_since(uint64_t since, uint64_t &next_offset, bool &truncated) const {
+    const uint64_t total = usart_log_base_offset_ + usart_log_.size();
+    next_offset = total;
+    truncated = since < usart_log_base_offset_;
+    if (since >= total) return {};
+    const size_t start = truncated ? 0u : static_cast<size_t>(since - usart_log_base_offset_);
+    return usart_log_.substr(start);
+}
+
+void SpicboardUi::set_running(bool running) {
+    running_ = running;
+    last_render_ns_ = 0;
+    last_tick_ns_ = 0;
+}
+
+uint64_t SpicboardUi::step_instructions(uint64_t count, int jit_override) {
+    running_ = false;
+    if (!mcu_ || count == 0u) {
+        finalize_seg7_frame(false);
+        return 0u;
+    }
+    const bool eff_jit = (jit_override < 0) ? use_jit_ : (jit_override > 0 && vjit::is_supported());
+    mcu_->begin_duty_window();
+    uint64_t done = 0u;
+    const uint64_t sample_stride = (count > 200000u) ? 4096u : 64u;
+    while (done < count) {
+        const uint64_t chunk = std::min(count - done, sample_stride);
+        uint64_t ran = 0u;
+        if (eff_jit && chunk > 1u) {
+            ran = mcu_->step_jit(static_cast<int32_t>(chunk));
+        } else {
+            for (uint64_t i = 0; i < chunk; ++i) mcu_->step();
+            ran = chunk;
+        }
+        if (ran == 0u) break;
+        done += ran;
+        total_steps_ += ran;
+        sample_seg7();
+    }
+    finalize_seg7_frame(true);
+    last_render_ns_ = 0;
+    return done;
+}
+
+uint64_t SpicboardUi::step_cycles(uint64_t cycles, int jit_override) {
+    running_ = false;
+    if (!mcu_ || cycles == 0u) {
+        finalize_seg7_frame(false);
+        return 0u;
+    }
+    const bool eff_jit = (jit_override < 0) ? use_jit_ : (jit_override > 0 && vjit::is_supported());
+    mcu_->begin_duty_window();
+    uint64_t rem = cycles;
+    uint64_t total_ran = 0u;
+    const uint64_t stride = (cycles > 500000u) ? 16384u : 256u;
+    while (rem > 0u) {
+        const uint64_t chunk = std::min(rem, stride);
+        const uint64_t ran = mcu_->run_cycles(chunk, eff_jit);
+        total_ran += ran;
+        total_steps_ += ran;
+        sample_seg7();
+        if (chunk >= rem) break;
+        rem -= chunk;
+    }
+    finalize_seg7_frame(true);
+    last_render_ns_ = 0;
+    return total_ran;
+}
+
+bool SpicboardUi::load_firmware_from_bytes(const uint8_t *data, size_t size, const std::string &hint,
+                                           const std::string &label, std::string &err) {
+    atmegavm::LoadedFirmware fw;
+    if (!atmegavm::load_firmware_bytes(data, size, hint, fw, err)) {
+        return false;
+    }
+    loaded_image_ = std::move(fw.flash);
+    loaded_file_path_.clear();
+    has_watched_stamp_ = false;
+    active_demo_ = -1;
+    loaded_label_ = label.empty() ? ("MCP (" + fw.format + ")") : label;
+    if (fw.has_detected_mcu && mcu_ && mcu_->model() != fw.detected_mcu && !board_cfg_.has_mcu) {
+        detach_board_components();
+        mcu_->set_model(fw.detected_mcu);
+        attach_board_components();
+        sync_arduino_signature();
+    }
+    if (mcu_ && mcu_->is_328pb() && vjit::is_supported()) {
+        use_jit_ = true;
+    }
+    turbo_mode_ = false;
+    append_log("[MCP] Loaded " + loaded_label_ + " (" + std::to_string(loaded_image_.size()) + " B)\n");
+    reset_mcu();
+    return true;
+}
+
+void SpicboardUi::set_button_state(size_t idx, bool pressed) {
+    drive_button(idx, pressed);
+    last_render_ns_ = 0;
+}
+
+bool SpicboardUi::set_gpio_mode(int port, int bit, int mode) {
+    if (port < 0 || port >= 5 || bit < 0 || bit >= 8) return false;
+    GpioInject m = (mode == 1) ? GpioInject::ForceLow
+                 : (mode == 2) ? GpioInject::ForceHigh
+                               : GpioInject::Floating;
+    drive_gpio_inject(port, bit, m);
+    last_render_ns_ = 0;
+    return true;
+}
+
+void SpicboardUi::clear_gpio_modes() {
+    clear_all_gpio_injects();
+    last_render_ns_ = 0;
+}
+
+bool SpicboardUi::region_rect(const std::string &name, int &x, int &y, int &w, int &h) const {
+    const std::string low = to_lower_ascii(name);
+    auto set_clamped = [&](int rx, int ry, int rw, int rh) -> bool {
+        int x0 = std::clamp(rx, 0, kWidth);
+        int y0 = std::clamp(ry, 0, kHeight);
+        int x1 = std::clamp(rx + rw, x0, kWidth);
+        int y1 = std::clamp(ry + rh, y0, kHeight);
+        if (x1 <= x0 || y1 <= y0) return false;
+        x = x0; y = y0; w = x1 - x0; h = y1 - y0;
+        return true;
+    };
+    if (low.empty() || low == "full") return set_clamped(0, 0, kWidth, kHeight);
+    if (low == "pcb" || low == "board") return set_clamped(16, 78, 654, 318);
+    if (low == "gpio") return set_clamped(16, 404, 654, 140);
+    if (low == "console" || low == "usart" || low == "serial") return set_clamped(16, 554, 654, 132);
+    if (low == "cpu" || low == "telemetry") return set_clamped(684, 78, 420, 466);
+    if (low == "settings") return settings_open_ ? set_clamped(240, 76, 640, 548) : false;
+    if (low == "oled") return (board_cfg_.has_oled && oled_rc_.w > 0)
+                                  ? set_clamped(oled_rc_.x - 2, oled_rc_.y - 2, oled_rc_.w + 4, oled_rc_.h + 4)
+                                  : false;
+    if (low == "i2c") return (i2c_strip_rc_.w > 0)
+                                 ? set_clamped(i2c_strip_rc_.x - 2, i2c_strip_rc_.y - 2, i2c_strip_rc_.w + 4, i2c_strip_rc_.h + 4)
+                                 : false;
+    if (low == "leds" && !leds_.empty()) {
+        int x0 = kWidth, y0 = kHeight, x1 = 0, y1 = 0;
+        for (const auto &l : leds_) {
+            x0 = std::min(x0, l.cx - l.radius - 22);
+            y0 = std::min(y0, l.cy - l.radius - 12);
+            x1 = std::max(x1, l.cx + l.radius + 22);
+            y1 = std::max(y1, l.cy + l.radius + 26);
+        }
+        return set_clamped(x0, y0, x1 - x0, y1 - y0);
+    }
+    if (low == "seg7" && !seg7s_.empty()) {
+        int x0 = kWidth, y0 = kHeight, x1 = 0, y1 = 0;
+        for (const auto &s : seg7s_) {
+            x0 = std::min(x0, s.rc.x); y0 = std::min(y0, s.rc.y);
+            x1 = std::max(x1, s.rc.x + s.rc.w); y1 = std::max(y1, s.rc.y + s.rc.h);
+        }
+        return set_clamped(x0 - 8, y0 - 8, (x1 - x0) + 16, (y1 - y0) + 16);
+    }
+    if (low.rfind("seg7:", 0) == 0) {
+        int idx = std::atoi(low.c_str() + 5);
+        if (idx >= 0 && static_cast<size_t>(idx) < seg7s_.size()) {
+            const Rect &r = seg7s_[idx].rc;
+            return set_clamped(r.x - 4, r.y - 4, r.w + 8, r.h + 8);
+        }
+        return false;
+    }
+    if (low == "lcd" && !lcds_.empty()) {
+        int x0 = kWidth, y0 = kHeight, x1 = 0, y1 = 0;
+        for (const auto &l : lcds_) {
+            x0 = std::min(x0, l.rc.x); y0 = std::min(y0, l.rc.y);
+            x1 = std::max(x1, l.rc.x + l.rc.w); y1 = std::max(y1, l.rc.y + l.rc.h);
+        }
+        return set_clamped(x0 - 6, y0 - 6, (x1 - x0) + 12, (y1 - y0) + 12);
+    }
+    if (low.rfind("lcd:", 0) == 0) {
+        int idx = std::atoi(low.c_str() + 4);
+        if (idx >= 0 && static_cast<size_t>(idx) < lcds_.size()) {
+            const Rect &r = lcds_[idx].rc;
+            return set_clamped(r.x - 4, r.y - 4, r.w + 8, r.h + 8);
+        }
+        return false;
+    }
+    return false;
+}
+
+void SpicboardUi::set_settings_open(bool open) {
+    settings_open_ = open;
+    focused_field_ = 0;
+    if (open) {
+        mcp_port_edit_ = std::to_string(mcp_status_.port);
+        arduino_port_edit_ = std::to_string(arduino_status_.port);
+        settings_msg_.clear();
+        settings_msg_err_ = false;
+    }
+    last_render_ns_ = 0;
+}
+
+bool SpicboardUi::handle_escape() {
+    if (settings_open_) {
+        set_settings_open(false);
+        return true;
+    }
+    return false;
+}
+
+void SpicboardUi::set_mcp_status(const McpUiStatus &st) {
+    const bool changed = (mcp_status_.enabled != st.enabled || mcp_status_.listening != st.listening ||
+                          mcp_status_.port != st.port || mcp_status_.requests != st.requests ||
+                          mcp_status_.error != st.error);
+    mcp_status_ = st;
+    if (focused_field_ != 1) mcp_port_edit_ = std::to_string(st.port);
+    if (changed) last_render_ns_ = 0;
+}
+
+void SpicboardUi::set_arduino_status(const ArduinoUiStatus &st) {
+    const bool changed = (arduino_status_.enabled != st.enabled || arduino_status_.port != st.port ||
+                          arduino_status_.endpoint != st.endpoint || arduino_status_.error != st.error ||
+                          arduino_status_.external_transport != st.external_transport);
+    arduino_status_ = st;
+    if (focused_field_ != 2) arduino_port_edit_ = std::to_string(st.port);
+    if (changed && settings_open_) last_render_ns_ = 0;
+}
+
+void SpicboardUi::set_on_apply_mcp(std::function<void(bool, uint16_t)> fn) { on_apply_mcp_ = std::move(fn); }
+void SpicboardUi::set_on_apply_arduino_tcp(std::function<void(bool, uint16_t)> fn) { on_apply_arduino_tcp_ = std::move(fn); }
+void SpicboardUi::set_on_save_settings(std::function<bool(std::string &)> fn) { on_save_settings_ = std::move(fn); }
+
+atmegavm::AppSettings SpicboardUi::export_settings() const {
+    atmegavm::AppSettings s;
+    s.mcp_enabled = mcp_status_.enabled;
+    s.mcp_port = mcp_status_.port;
+    s.arduino_tcp_enabled = arduino_status_.enabled && !arduino_status_.external_transport;
+    s.arduino_tcp_port = arduino_status_.port;
+    s.adc_noise_lsb = mcu_ ? mcu_->adc_noise_lsb() : 0u;
+    s.auto_reload = auto_reload_;
+    s.i2c_trace = i2c_trace_;
+    s.oled_rotate_180 = oled_rotate_180_;
+    return s;
+}
+
+void SpicboardUi::set_auto_reload(bool enabled) {
+    auto_reload_ = enabled;
+    if (enabled && !loaded_file_path_.empty()) {
+        capture_watched_stamp();
+    }
+    last_render_ns_ = 0;
+}
+
+void SpicboardUi::capture_watched_stamp() {
+    has_watched_stamp_ = false;
+    if (loaded_file_path_.empty()) return;
+    std::error_code ec;
+    const std::filesystem::path p = atmegavm::path_from_string(loaded_file_path_);
+    if (!std::filesystem::is_regular_file(p, ec) || ec) return;
+    auto ft = std::filesystem::last_write_time(p, ec);
+    if (ec) return;
+    uint64_t sz = std::filesystem::file_size(p, ec);
+    if (ec) return;
+    watched_mtime_ns_ = std::chrono::duration_cast<std::chrono::nanoseconds>(ft.time_since_epoch()).count();
+    watched_size_ = sz;
+    has_watched_stamp_ = true;
+}
+
+bool SpicboardUi::check_auto_reload(int64_t now_ns_val, bool force) {
+    if (!auto_reload_ || loaded_file_path_.empty()) return false;
+    constexpr int64_t kPollIntervalNs = 300000000LL; // 300 ms
+    if (!force && last_watch_check_ns_ != 0 && (now_ns_val - last_watch_check_ns_) < kPollIntervalNs) {
+        return false;
+    }
+    last_watch_check_ns_ = now_ns_val;
+
+    std::error_code ec;
+    const std::filesystem::path p = atmegavm::path_from_string(loaded_file_path_);
+    if (!std::filesystem::is_regular_file(p, ec) || ec) return false;
+    auto ft = std::filesystem::last_write_time(p, ec);
+    if (ec) return false;
+    uint64_t sz = std::filesystem::file_size(p, ec);
+    if (ec || sz == 0u) return false;
+    int64_t mtime_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(ft.time_since_epoch()).count();
+    if (has_watched_stamp_ && mtime_ns == watched_mtime_ns_ && sz == watched_size_) {
+        return false;
+    }
+
+    atmegavm::LoadedFirmware fw;
+    std::string err;
+    if (!atmegavm::load_firmware_file(loaded_file_path_, fw, err)) {
+        // Likely mid-write by compiler/Arduino IDE; retry on next poll without touching running flash.
+        return false;
+    }
+    watched_mtime_ns_ = mtime_ns;
+    watched_size_ = sz;
+    has_watched_stamp_ = true;
+    loaded_image_ = std::move(fw.flash);
+    append_log("[RELOAD] " + loaded_label_ + " (" + std::to_string(loaded_image_.size()) + " B)\n");
+    reset_mcu();
+    return true;
+}
+
+void SpicboardUi::sync_arduino_signature() {
+    if (!arduino_link_ || !mcu_) return;
+    if (mcu_->is_328pb()) {
+        // Report ATmega328P signature so standard `avrdude -c arduino -p atmega328p` accepts uploads.
+        arduino_link_->bootloader().set_signature(0x1Eu, 0x95u, 0x0Fu);
+    } else {
+        arduino_link_->bootloader().set_signature(0x1Eu, 0x95u, 0x02u);
+    }
+}
+
+void SpicboardUi::set_arduino_link(atmegavm::ArduinoLink *link) {
+    if (arduino_link_) {
+        auto &bl = arduino_link_->bootloader();
+        bl.set_flash_reader(nullptr);
+        bl.set_flash_commit(nullptr);
+        bl.set_reset_callback(nullptr);
+        bl.set_uart_rx(nullptr);
+    }
+    arduino_link_ = link;
+    if (!arduino_link_) return;
+    sync_arduino_signature();
+    auto &bl = arduino_link_->bootloader();
+    bl.set_flash_reader([this](size_t byte_addr) -> uint8_t {
+        if (!mcu_ || !mcu_->cpu()) return 0xFFu;
+        uint16_t word = mcu_->cpu()->fetch_flash_word(static_cast<uint16_t>((byte_addr >> 1u) & 0x3FFFu));
+        return (byte_addr & 1u) ? static_cast<uint8_t>(word >> 8u) : static_cast<uint8_t>(word & 0xFFu);
+    });
+    bl.set_flash_commit([this](const std::vector<uint8_t> &img) {
+        apply_uploaded_flash(img, "STK500 upload");
+    });
+    bl.set_reset_callback([this]() {
+        reset_mcu();
+    });
+    bl.set_uart_rx([this](uint8_t b) {
+        if (mcu_ && mcu_->usart()) mcu_->usart()->push_rx_byte(b);
+    });
+}
+
+void SpicboardUi::apply_uploaded_flash(const std::vector<uint8_t> &image, const std::string &label) {
+    loaded_image_ = image;
+    loaded_file_path_.clear();
+    has_watched_stamp_ = false;
+    active_demo_ = -1;
+    loaded_label_ = label;
+    if (mcu_ && mcu_->is_328pb() && vjit::is_supported()) {
+        use_jit_ = true;
+    }
+    turbo_mode_ = false;
+    running_ = true;
+    append_log("[STK500] Flashed " + std::to_string(loaded_image_.size()) + " B via " +
+               (arduino_link_ ? arduino_link_->endpoint() : label) + "\n");
+    reset_mcu();
 }
 
 void SpicboardUi::set_oled_rotate_180(bool rotated) {
@@ -1356,18 +1952,18 @@ void SpicboardUi::sample_seg7() {
     }
 }
 
-void SpicboardUi::finalize_seg7_frame() {
+void SpicboardUi::finalize_seg7_frame(bool use_duty_window) {
     mcu_->snapshot_duty_window();
     for (auto &led : leds_) {
         float target = led.lit() ? 1.0f : 0.0f;
-        if (running_ && led.spec.pin.is_gpio()) {
+        if (use_duty_window && led.spec.pin.is_gpio()) {
             float on_duty = led.spec.active_low
                 ? mcu_->port_pin_low_duty(led.spec.pin.port_index(), led.spec.pin.bit)
                 : mcu_->port_pin_duty(led.spec.pin.port_index(), led.spec.pin.bit);
             // Perceptual gamma curve so PWM LED waves look smooth to the human eye
             target = (on_duty <= 0.001f) ? 0.0f : std::pow(std::clamp(on_duty, 0.0f, 1.0f), 0.55f);
         }
-        led.brightness = running_ ? (led.brightness * 0.25f + target * 0.75f) : target;
+        led.brightness = use_duty_window ? (led.brightness * 0.25f + target * 0.75f) : target;
         if (led.brightness < 0.01f) led.brightness = 0.0f;
     }
     for (auto &seg : seg7s_) {
@@ -1375,7 +1971,7 @@ void SpicboardUi::finalize_seg7_frame() {
             for (int i = 0; i < 7; ++i) {
                 float duty = mcu_->v3_seg7_duty(seg.shift_digit, i);
                 float target = std::min(1.0f, duty * 2.4f); // 1/2 multiplex boost
-                seg.brightness[i] = running_ ? (seg.brightness[i] * 0.35f + target * 0.65f) : target;
+                seg.brightness[i] = use_duty_window ? (seg.brightness[i] * 0.35f + target * 0.65f) : target;
                 if (seg.brightness[i] < 0.02f) seg.brightness[i] = 0.0f;
             }
             seg.brightness[7] = 0.0f;
@@ -1397,6 +1993,14 @@ void SpicboardUi::finalize_seg7_frame() {
 void SpicboardUi::handle_event(const UiEvent &ev) {
     if (ev.type != UiEvent::Type::MouseMove) {
         last_render_ns_ = 0;
+    }
+    if (settings_open_) {
+        if (ev.type == UiEvent::Type::MouseMove) {
+            hover_x_ = ev.x;
+            hover_y_ = ev.y;
+        }
+        handle_settings_event(ev);
+        return;
     }
     if (ev.type == UiEvent::Type::MouseMove) {
         hover_x_ = ev.x;
@@ -1439,6 +2043,7 @@ void SpicboardUi::handle_event(const UiEvent &ev) {
             total_steps_++;
         } else if (rc_btn_reset_.contains(ev.x, ev.y)) {
             reset_mcu();
+            if (arduino_link_) arduino_link_->arm_bootloader(now_ns() / 1000000LL, 2000, false);
         } else if (rc_btn_jit_.contains(ev.x, ev.y)) {
             set_use_jit(!use_jit_);
         } else if (rc_btn_speed_.contains(ev.x, ev.y)) {
@@ -1472,8 +2077,10 @@ void SpicboardUi::handle_event(const UiEvent &ev) {
                     }
                 }
             }
+        } else if (rc_btn_settings_.contains(ev.x, ev.y)) {
+            set_settings_open(true);
         } else if (rc_btn_clear_.contains(ev.x, ev.y)) {
-            usart_log_.clear();
+            clear_usart_log();
         } else if (board_cfg_.has_oled && rc_btn_oled_rot_.contains(ev.x, ev.y)) {
             oled_rotate_180_ = !oled_rotate_180_;
         } else {
@@ -1553,11 +2160,19 @@ void SpicboardUi::handle_event(const UiEvent &ev) {
     if (ev.type == UiEvent::Type::KeyDown) {
         if (ev.key == ' ') running_ = !running_;
         else if (ev.key == 'S') { running_ = false; mcu_->step(); sample_seg7(); total_steps_++; }
-        else if (ev.key == 'R') reset_mcu();
+        else if (ev.key == 'R') {
+            reset_mcu();
+            if (arduino_link_) arduino_link_->arm_bootloader(now_ns() / 1000000LL, 2000, false);
+        }
         else if (ev.key == 'J') set_use_jit(!use_jit_);
         else if (ev.key == 'T') turbo_mode_ = !turbo_mode_;
         else if (ev.key == 'B') cycle_board_preset();
+        else if (ev.key == 'W') {
+            set_auto_reload(!auto_reload_);
+            append_log(auto_reload_ ? "[WATCH] Auto-reload ON\n" : "[WATCH] Auto-reload OFF\n");
+        }
         else if (ev.key == 'O' && board_cfg_.has_oled) { oled_rotate_180_ = !oled_rotate_180_; }
+        else if (ev.key == ',') { set_settings_open(true); }
         else {
             for (size_t i = 0; i < buttons_.size(); ++i) {
                 if (buttons_[i].spec.hotkey != 0 && ev.key == buttons_[i].spec.hotkey) {
@@ -1594,7 +2209,12 @@ void SpicboardUi::tick_frame() {
         stats_window_start_ns_ = t_start;
     }
 
-    if (running_) {
+    if (arduino_link_) {
+        arduino_link_->poll(t_start / 1000000LL);
+    }
+    check_auto_reload(t_start);
+
+    if (running_ && !(arduino_link_ && arduino_link_->is_programming())) {
         if (!turbo_mode_) {
             if (mcu_->is_328pb()) {
                 // Real-time 16 MHz cycle-accurate slice (duty-cycle accumulation happens inside atmega32)
@@ -1781,7 +2401,9 @@ void SpicboardUi::draw_oled_widget() {
     } else {
         draw_text(sx + 68, sy + 56, "OLED 128x64 (OFF)", 0x334155u, 1);
     }
-    draw_text(oled_rc_.x + 8, oled_rc_.y + oled_rc_.h - 11, "SSD1306 I2C 0x3C", 0x64748Bu, 1);
+    char oled_cap[32];
+    snprintf(oled_cap, sizeof(oled_cap), "SSD1306 I2C 0x%02X", static_cast<unsigned>(oled.address_7bit()));
+    draw_text(oled_rc_.x + 8, oled_rc_.y + oled_rc_.h - 11, oled_cap, 0x64748Bu, 1);
     bool rot_hov = rc_btn_oled_rot_.contains(hover_x_, hover_y_);
     fill_round_rect(rc_btn_oled_rot_.x, rc_btn_oled_rot_.y, rc_btn_oled_rot_.w, rc_btn_oled_rot_.h,
                     3, oled_rotate_180_ ? kBtnActive : (rot_hov ? kBtnHover : 0x111827u));
@@ -1792,6 +2414,82 @@ void SpicboardUi::draw_oled_widget() {
     draw_text(rc_btn_oled_rot_.x + (rc_btn_oled_rot_.w - rtw) / 2,
               rc_btn_oled_rot_.y + 3, rot_lbl,
               oled_rotate_180_ ? 0xFFFFFFu : 0x94A3B8u, 1);
+}
+
+void SpicboardUi::draw_lcd_widget(const LcdRuntime &lcd) {
+    const Rect &rc = lcd.rc;
+    if (rc.w <= 16 || rc.h <= 24 || !lcd.dev) return;
+    const int cols = lcd.dev->cols();
+    const int rows = lcd.dev->rows();
+    const bool bl = lcd.dev->backlight();
+    const bool blue = lcd.spec.blue;
+
+    fill_round_rect(rc.x, rc.y, rc.w, rc.h, 6, 0x0B0F17u);
+    stroke_rect(rc.x, rc.y, rc.w, rc.h, 0x334155u);
+
+    const int gx = rc.x + 4;
+    const int gy = rc.y + 4;
+    const int gw = rc.w - 8;
+    const int gh = rc.h - 20;
+    const uint32_t glass_bg = blue ? (bl ? 0x1448A8u : 0x0A1D42u) : (bl ? 0x6B9E23u : 0x223310u);
+    const uint32_t cell_bg  = blue ? (bl ? 0x113E92u : 0x081838u) : (bl ? 0x5D8B1Eu : 0x1D2C0Du);
+    const uint32_t ink_col  = blue ? (bl ? 0xE0F2FEu : 0x3B5998u) : (bl ? 0x0E1F05u : 0x3B5420u);
+    fill_rect(gx, gy, gw, gh, glass_bg);
+
+    const int sc = (cols * 12 + 12 <= rc.w && rows * 16 + 26 <= rc.h) ? 2 : 1;
+    const int tx = gx + std::max(1, (gw - (cols * 6 * sc - sc)) / 2);
+    const int ty = gy + std::max(1, (gh - (rows * 8 * sc - sc)) / 2);
+    for (int r = 0; r < rows; ++r) {
+        for (int c = 0; c < cols; ++c) {
+            const int cx = tx + c * 6 * sc;
+            const int cy = ty + r * 8 * sc;
+            fill_rect(cx, cy, 5 * sc, 7 * sc, cell_bg);
+            char ch = lcd.dev->char_at(r, c);
+            if (ch != ' ') {
+                draw_char(cx, cy, ch, ink_col, sc);
+            }
+        }
+    }
+
+    char cap[48];
+    snprintf(cap, sizeof(cap), "%s %dx%d I2C 0x%02X",
+             lcd.spec.label.c_str(), cols, rows, static_cast<unsigned>(lcd.dev->address_7bit()));
+    std::string cap_s(cap);
+    if (static_cast<int>(cap_s.size()) * 6 > rc.w - 8) {
+        snprintf(cap, sizeof(cap), "%dx%d 0x%02X", cols, rows, static_cast<unsigned>(lcd.dev->address_7bit()));
+        cap_s = cap;
+    }
+    int tw = static_cast<int>(cap_s.size()) * 6;
+    draw_text(rc.x + (rc.w - tw) / 2, rc.y + rc.h - 11, cap_s, 0x94A3B8u, 1);
+}
+
+void SpicboardUi::draw_i2c_strip() {
+    const Rect &rc = i2c_strip_rc_;
+    if (rc.w <= 0 || rc.h <= 0 || i2c_addrs_.empty()) return;
+    fill_round_rect(rc.x, rc.y, rc.w, rc.h, 5, 0x0B121Eu);
+    stroke_rect(rc.x, rc.y, rc.w, rc.h, 0x334155u);
+    const char *title = (mcu_ && mcu_->is_328pb()) ? "I2C BUS (A4/A5)" : "I2C BUS (PC1/PC0)";
+    int ttw = static_cast<int>(std::strlen(title)) * 6;
+    draw_text(rc.x + (rc.w - ttw) / 2, rc.y + 6, title, 0x94A3B8u, 1);
+
+    auto fmt_row = [&](size_t start, size_t end) {
+        std::string s;
+        char buf[8];
+        for (size_t i = start; i < end && i < i2c_addrs_.size(); ++i) {
+            if (!s.empty()) s.push_back(' ');
+            snprintf(buf, sizeof(buf), "0x%02X", static_cast<unsigned>(i2c_addrs_[i]));
+            s += buf;
+        }
+        return s;
+    };
+    const size_t per_row = std::max<size_t>(1u, static_cast<size_t>((rc.w - 8) / 30));
+    std::string r0 = fmt_row(0, per_row);
+    draw_text(rc.x + (rc.w - static_cast<int>(r0.size()) * 6) / 2, rc.y + 19, r0, 0x38BDF8u, 1);
+    if (i2c_addrs_.size() > per_row && rc.h >= 44) {
+        std::string r1 = fmt_row(per_row, per_row * 2u);
+        if (i2c_addrs_.size() > per_row * 2u) r1 += "..";
+        draw_text(rc.x + (rc.w - static_cast<int>(r1.size()) * 6) / 2, rc.y + 31, r1, 0x38BDF8u, 1);
+    }
 }
 
 void SpicboardUi::draw_char(int x, int y, char c, uint32_t col, int scale) {
@@ -1877,25 +2575,40 @@ void SpicboardUi::draw_seg7_widget(const Seg7Runtime &seg) {
 void SpicboardUi::draw_analog_widget(size_t idx) {
     const AnalogRuntime &an = analogs_[idx];
     const Rect &rc = an.track_rc;
-    int mv = (an.value_pct * 5000) / 100;
-    int adc10 = (an.value_pct * 1023) / 100;
-
     char hdr[64];
-    if (rc.w < 155) {
-        snprintf(hdr, sizeof(hdr), "%s: %4dmV", an.spec.label.c_str(), mv);
+    uint32_t accent = kAccentBlue;
+
+    if (an.kind == AnalogRuntime::Kind::BmeTemp) {
+        const float v = an.bme ? an.bme->temperature_c() : 0.0f;
+        snprintf(hdr, sizeof(hdr), "%s: %.1fC", an.spec.label.c_str(), static_cast<double>(v));
+        accent = 0xF97316u;
+    } else if (an.kind == AnalogRuntime::Kind::BmeHum) {
+        const float v = an.bme ? an.bme->humidity_pct() : 0.0f;
+        snprintf(hdr, sizeof(hdr), "%s: %d%%", an.spec.label.c_str(), static_cast<int>(std::lround(v)));
+        accent = 0x06B6D4u;
+    } else if (an.kind == AnalogRuntime::Kind::BhLux) {
+        const float v = an.bh ? an.bh->lux() : 0.0f;
+        snprintf(hdr, sizeof(hdr), "%s: %dlx", an.spec.label.c_str(), static_cast<int>(std::lround(v)));
+        accent = 0xEAB308u;
     } else {
-        snprintf(hdr, sizeof(hdr), "%s %s: %4dmV (%d)",
-                 an.spec.label.c_str(), an.spec.pin.to_string().c_str(), mv, adc10);
+        int mv = (an.value_pct * 5000) / 100;
+        int adc10 = (an.value_pct * 1023) / 100;
+        if (rc.w < 155) {
+            snprintf(hdr, sizeof(hdr), "%s: %4dmV", an.spec.label.c_str(), mv);
+        } else {
+            snprintf(hdr, sizeof(hdr), "%s %s: %4dmV (%d)",
+                     an.spec.label.c_str(), an.spec.pin.to_string().c_str(), mv, adc10);
+        }
     }
     draw_text(rc.x, rc.y - 13, hdr, kTextPrimary, 1);
 
     fill_round_rect(rc.x, rc.y + 4, rc.w, 8, 4, 0x0B1510u);
     int fill_w = (rc.w * an.value_pct) / 100;
-    fill_round_rect(rc.x, rc.y + 4, fill_w, 8, 4, kAccentBlue);
+    fill_round_rect(rc.x, rc.y + 4, fill_w, 8, 4, accent);
 
     int knob_x = rc.x + fill_w;
     fill_circle(knob_x, rc.y + 8, 7, 0xE2E8F0u);
-    fill_circle(knob_x, rc.y + 8, 3, kAccentBlue);
+    fill_circle(knob_x, rc.y + 8, 3, accent);
 }
 
 void SpicboardUi::draw_board_button_widget(size_t idx) {
@@ -2035,16 +2748,23 @@ void SpicboardUi::render() {
     draw_button(rc_btn_demo_[3], "DEMO 4: JIT Bench",  active_demo_ == 3);
     draw_button(rc_btn_noise_, mcu_->adc_noise_lsb() > 0u ? "NOISE: ON" : "NOISE: OFF", mcu_->adc_noise_lsb() > 0u);
     draw_button(rc_btn_vcd_, mcu_->is_vcd_recording() ? "VCD: REC" : "VCD: OFF", mcu_->is_vcd_recording(), mcu_->is_vcd_recording());
+    draw_button(rc_btn_settings_, "SETTINGS", settings_open_ || mcp_status_.listening);
+    if (mcp_status_.listening) {
+        fill_circle(rc_btn_settings_.x + 10, rc_btn_settings_.y + rc_btn_settings_.h / 2, 3, kAccentGreen);
+    }
     std::string act = "Active: " + loaded_label_;
-    if (act.size() > 36) act = act.substr(0, 33) + "...";
-    draw_text(888, 52, act, kTextMuted, 1);
+    if (!loaded_file_path_.empty() && auto_reload_) act += " [W]";
+    if (act.size() > 26) act = act.substr(0, 23) + "...";
+    draw_text(946, 52, act, kTextMuted, 1);
 
     // --- Left Top: Dynamic Virtual Board PCB ---
     uint32_t pcb_bg = (board_cfg_.skin == "ampel") ? 0x1B222Cu
                     : (board_cfg_.skin == "coffee") ? 0x261B16u
+                    : (board_cfg_.skin == "arduino") ? 0x0B3B49u
                     : kPcbColor;
     uint32_t pcb_bd = (board_cfg_.skin == "ampel") ? 0x475569u
                     : (board_cfg_.skin == "coffee") ? 0x6B442Au
+                    : (board_cfg_.skin == "arduino") ? 0x0E7490u
                     : kPcbBorder;
     fill_round_rect(16, 78, 654, 318, 10, pcb_bg);
     stroke_rect(16, 78, 654, 318, pcb_bd);
@@ -2055,7 +2775,8 @@ void SpicboardUi::render() {
         draw_text(28, 108, desc, 0x89C4A7u, 1);
     }
 
-    if (leds_.empty() && seg7s_.empty() && buttons_.empty() && analogs_.empty()) {
+    if (leds_.empty() && seg7s_.empty() && buttons_.empty() && analogs_.empty() &&
+        lcds_.empty() && !board_cfg_.has_oled && i2c_addrs_.empty()) {
         // Bare ATmega32 DIP-40 diagram for GPIO Auto preset
         fill_round_rect(160, 148, 360, 198, 8, 0x111722u);
         stroke_rect(160, 148, 360, 198, 0x475569u);
@@ -2092,6 +2813,11 @@ void SpicboardUi::render() {
         for (const auto &seg : seg7s_) {
             draw_seg7_widget(seg);
         }
+        // Render I2C character LCDs & I2C bus strip
+        for (const auto &lcd : lcds_) {
+            draw_lcd_widget(lcd);
+        }
+        draw_i2c_strip();
         // Render SSD1306 128x64 OLED (if board has OLED)
         if (board_cfg_.has_oled) {
             draw_oled_widget();
@@ -2238,8 +2964,13 @@ void SpicboardUi::render() {
         draw_text(698, 470, line, kAccentGreen, 1);
     }
 
-    snprintf(line, sizeof(line), "BOARD: %zu LEDs | %zu 7-Seg | %zu Btns | %zu ADC",
-             leds_.size(), seg7s_.size(), buttons_.size(), analogs_.size());
+    if (!i2c_addrs_.empty()) {
+        snprintf(line, sizeof(line), "BOARD: %zu LEDs | %zu LCD | %zu I2C | %zu Sliders",
+                 leds_.size(), lcds_.size(), i2c_addrs_.size(), analogs_.size());
+    } else {
+        snprintf(line, sizeof(line), "BOARD: %zu LEDs | %zu 7-Seg | %zu Btns | %zu ADC",
+                 leds_.size(), seg7s_.size(), buttons_.size(), analogs_.size());
+    }
     draw_text(698, 504, line, 0x93C5FDu, 1);
     draw_text(698, 520, "Tip: loads .elf (auto-MCU), .hex, .bin + .board", kTextMuted, 1);
 
@@ -2257,6 +2988,289 @@ void SpicboardUi::render() {
               board_cfg_.has_oled ? "[1..4] Buttons / Switches [O] Rotate OLED 180"
                                   : "[1..4] Trigger Board Buttons / Toggle Switches",
               kTextMuted, 1);
-    draw_text(698, 654, "LED '-'=Active-Low  '+'=Active-High  CA/CC=7-Seg", 0x7AB596u, 1);
+    draw_text(698, 654, "LED '-'=Active-Low  '+'=Active-High  [,] Settings", 0x7AB596u, 1);
     draw_text(698, 668, "PU=Ext Pull-Up  PD=Ext Pull-Down  SW=Toggle", 0x7AB596u, 1);
+
+    if (settings_open_) {
+        draw_settings_panel();
+    }
+}
+
+namespace {
+bool parse_port_str(const std::string &s, uint16_t &out) {
+    if (s.empty() || s.size() > 5u) return false;
+    int v = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+        v = v * 10 + (c - '0');
+    }
+    if (v < 1 || v > 65535) return false;
+    out = static_cast<uint16_t>(v);
+    return true;
+}
+} // namespace
+
+bool SpicboardUi::handle_settings_event(const UiEvent &ev) {
+    const Rect panel{240, 76, 640, 548};
+    const Rect btn_x{844, 88, 24, 24};
+    const Rect mcp_toggle{420, 148, 108, 24};
+    const Rect mcp_dec{420, 182, 24, 24};
+    const Rect mcp_field{448, 182, 88, 24};
+    const Rect mcp_inc{540, 182, 24, 24};
+    const Rect mcp_apply{574, 182, 76, 24};
+    const Rect ard_toggle{420, 302, 108, 24};
+    const Rect ard_dec{420, 336, 24, 24};
+    const Rect ard_field{448, 336, 88, 24};
+    const Rect ard_inc{540, 336, 24, 24};
+    const Rect ard_apply{574, 336, 76, 24};
+    const Rect emu_btn[8] = {
+        {272, 434, 278, 26}, {570, 434, 278, 26},
+        {272, 468, 278, 26}, {570, 468, 278, 26},
+        {272, 502, 278, 26}, {570, 502, 278, 26},
+        {272, 536, 278, 26}, {570, 536, 278, 26},
+    };
+    const Rect btn_save{260, 580, 140, 28};
+    const Rect btn_close{740, 580, 120, 28};
+
+    auto apply_mcp = [&](bool enable) {
+        uint16_t p = mcp_status_.port;
+        if (!parse_port_str(mcp_port_edit_, p)) {
+            settings_msg_ = "Invalid MCP port (1..65535)";
+            settings_msg_err_ = true;
+            return;
+        }
+        settings_msg_.clear();
+        if (on_apply_mcp_) {
+            on_apply_mcp_(enable, p);
+        } else {
+            mcp_status_.enabled = enable;
+            mcp_status_.port = p;
+        }
+    };
+    auto apply_ard = [&](bool enable) {
+        if (arduino_status_.external_transport) return;
+        uint16_t p = arduino_status_.port;
+        if (!parse_port_str(arduino_port_edit_, p)) {
+            settings_msg_ = "Invalid Arduino port (1..65535)";
+            settings_msg_err_ = true;
+            return;
+        }
+        settings_msg_.clear();
+        if (on_apply_arduino_tcp_) {
+            on_apply_arduino_tcp_(enable, p);
+        } else {
+            arduino_status_.enabled = enable;
+            arduino_status_.port = p;
+        }
+    };
+
+    if (ev.type == UiEvent::Type::KeyDown) {
+        if (ev.key == UiEvent::kKeyEscape) {
+            set_settings_open(false);
+            return true;
+        }
+        if (focused_field_ == 1 || focused_field_ == 2) {
+            std::string &buf = (focused_field_ == 1) ? mcp_port_edit_ : arduino_port_edit_;
+            if (ev.key >= '0' && ev.key <= '9') {
+                if (buf.size() < 5u) buf.push_back(static_cast<char>(ev.key));
+            } else if (ev.key == UiEvent::kKeyBackspace) {
+                if (!buf.empty()) buf.pop_back();
+            } else if (ev.key == UiEvent::kKeyEnter) {
+                if (focused_field_ == 1) apply_mcp(mcp_status_.enabled);
+                else apply_ard(arduino_status_.enabled);
+                focused_field_ = 0;
+            }
+            return true;
+        }
+        if (ev.key == ',') {
+            set_settings_open(false);
+            return true;
+        }
+        return true;
+    }
+    if (ev.type != UiEvent::Type::MouseDown) return true;
+
+    if (!panel.contains(ev.x, ev.y) || btn_x.contains(ev.x, ev.y) || btn_close.contains(ev.x, ev.y)) {
+        set_settings_open(false);
+        return true;
+    }
+    focused_field_ = 0;
+    if (mcp_field.contains(ev.x, ev.y)) { focused_field_ = 1; return true; }
+    if (ard_field.contains(ev.x, ev.y) && !arduino_status_.external_transport) { focused_field_ = 2; return true; }
+    if (mcp_toggle.contains(ev.x, ev.y)) { apply_mcp(!mcp_status_.enabled); return true; }
+    if (mcp_dec.contains(ev.x, ev.y)) {
+        uint16_t p = mcp_status_.port; (void) parse_port_str(mcp_port_edit_, p);
+        if (p > 1u) --p;
+        mcp_port_edit_ = std::to_string(p);
+        if (mcp_status_.enabled) apply_mcp(true); else mcp_status_.port = p;
+        return true;
+    }
+    if (mcp_inc.contains(ev.x, ev.y)) {
+        uint16_t p = mcp_status_.port; (void) parse_port_str(mcp_port_edit_, p);
+        if (p < 65535u) ++p;
+        mcp_port_edit_ = std::to_string(p);
+        if (mcp_status_.enabled) apply_mcp(true); else mcp_status_.port = p;
+        return true;
+    }
+    if (mcp_apply.contains(ev.x, ev.y)) { apply_mcp(mcp_status_.enabled); return true; }
+
+    if (!arduino_status_.external_transport) {
+        if (ard_toggle.contains(ev.x, ev.y)) { apply_ard(!arduino_status_.enabled); return true; }
+        if (ard_dec.contains(ev.x, ev.y)) {
+            uint16_t p = arduino_status_.port; (void) parse_port_str(arduino_port_edit_, p);
+            if (p > 1u) --p;
+            arduino_port_edit_ = std::to_string(p);
+            if (arduino_status_.enabled) apply_ard(true); else arduino_status_.port = p;
+            return true;
+        }
+        if (ard_inc.contains(ev.x, ev.y)) {
+            uint16_t p = arduino_status_.port; (void) parse_port_str(arduino_port_edit_, p);
+            if (p < 65535u) ++p;
+            arduino_port_edit_ = std::to_string(p);
+            if (arduino_status_.enabled) apply_ard(true); else arduino_status_.port = p;
+            return true;
+        }
+        if (ard_apply.contains(ev.x, ev.y)) { apply_ard(arduino_status_.enabled); return true; }
+    }
+
+    if (emu_btn[0].contains(ev.x, ev.y) && mcu_) {
+        set_mcu_model(mcu_->is_328pb() ? McuModel::ATmega32 : McuModel::ATmega328PB);
+    } else if (emu_btn[1].contains(ev.x, ev.y)) {
+        set_use_jit(!use_jit_);
+    } else if (emu_btn[2].contains(ev.x, ev.y)) {
+        set_turbo(!turbo_mode_);
+    } else if (emu_btn[3].contains(ev.x, ev.y) && mcu_) {
+        uint8_t cur = mcu_->adc_noise_lsb();
+        uint8_t nxt = (cur == 0u) ? 1u : (cur == 1u) ? 2u : (cur == 2u) ? 4u : (cur == 4u) ? 8u : 0u;
+        set_adc_noise(nxt);
+    } else if (emu_btn[4].contains(ev.x, ev.y)) {
+        set_auto_reload(!auto_reload_);
+    } else if (emu_btn[5].contains(ev.x, ev.y)) {
+        set_i2c_trace(!i2c_trace_);
+    } else if (emu_btn[6].contains(ev.x, ev.y)) {
+        set_oled_rotate_180(!oled_rotate_180_);
+    } else if (emu_btn[7].contains(ev.x, ev.y)) {
+        cycle_board_preset();
+    } else if (btn_save.contains(ev.x, ev.y)) {
+        std::string msg;
+        if (on_save_settings_) {
+            settings_msg_err_ = !on_save_settings_(msg);
+            settings_msg_ = msg;
+        } else {
+            settings_msg_ = "Save handler unavailable";
+            settings_msg_err_ = true;
+        }
+    }
+    return true;
+}
+
+void SpicboardUi::draw_settings_panel() {
+    for (uint32_t &px : fb_) {
+        px = (px >> 2u) & 0x003F3F3Fu;
+    }
+    const Rect panel{240, 76, 640, 548};
+    fill_round_rect(panel.x, panel.y, panel.w, panel.h, 10, 0x111827u);
+    stroke_rect(panel.x, panel.y, panel.w, panel.h, 0x475569u);
+
+    draw_text(260, 88, "SETTINGS & LOCAL SERVICES", 0xE2E8F0u, 2);
+    draw_text(260, 109, "Network endpoints bind strictly to 127.0.0.1 (loopback only)", 0x94A3B8u, 1);
+    draw_button({844, 88, 24, 24}, "X", false);
+
+    // Section 1: MCP Server
+    fill_round_rect(260, 128, 600, 134, 7, 0x0B1220u);
+    stroke_rect(260, 128, 600, 134, mcp_status_.listening ? 0x22C55Eu : 0x2A3446u);
+    draw_text(274, 135, "MCP SERVER (AI AGENT BRIDGE)", 0x93C5FDu, 1);
+    draw_text(274, 156, "Server Status", kTextPrimary, 1);
+    draw_button({420, 148, 108, 24}, mcp_status_.enabled ? "MCP: ON" : "MCP: OFF", mcp_status_.enabled, mcp_status_.listening);
+    fill_round_rect(538, 150, 132, 20, 4, 0x102234u);
+    stroke_rect(538, 150, 132, 20, 0x1E3A5Fu);
+    draw_text(548, 157, "BIND: 127.0.0.1", 0x38BDF8u, 1);
+
+    draw_text(274, 190, "TCP Port (1..65535)", kTextPrimary, 1);
+    draw_button({420, 182, 24, 24}, "-", false);
+    fill_round_rect(448, 182, 88, 24, 4, 0x070B14u);
+    stroke_rect(448, 182, 88, 24, (focused_field_ == 1) ? 0x60A5FAu : 0x334155u);
+    std::string mp_txt = mcp_port_edit_ + ((focused_field_ == 1) ? "_" : "");
+    draw_text(458, 191, mp_txt, 0xF8FAFCu, 1);
+    draw_button({540, 182, 24, 24}, "+", false);
+    draw_button({574, 182, 76, 24}, "APPLY", false);
+
+    char st_buf[160];
+    if (mcp_status_.listening) {
+        snprintf(st_buf, sizeof(st_buf), "LISTENING  http://127.0.0.1:%u/mcp  (%llu req)",
+                 static_cast<unsigned>(mcp_status_.port),
+                 static_cast<unsigned long long>(mcp_status_.requests));
+        draw_text(274, 220, st_buf, 0x4ADE80u, 1);
+    } else if (!mcp_status_.error.empty()) {
+        std::string em = "ERROR: " + mcp_status_.error;
+        if (em.size() > 92u) em = em.substr(0, 89u) + "...";
+        draw_text(274, 220, em, 0xF87171u, 1);
+    } else {
+        draw_text(274, 220, "STOPPED  (click MCP: ON or pass --mcp-port 7742)", kTextMuted, 1);
+    }
+    draw_text(274, 240, "Streamable HTTP JSON-RPC 2.0 (POST /mcp) | Host/Origin protected", 0x64748Bu, 1);
+
+    // Section 2: Arduino STK500v1 Bridge
+    fill_round_rect(260, 276, 600, 114, 7, 0x0B1220u);
+    stroke_rect(260, 276, 600, 114, arduino_status_.enabled ? 0x06B6D4u : 0x2A3446u);
+    draw_text(274, 284, "ARDUINO STK500V1 / SERIAL BRIDGE", 0x67E8F9u, 1);
+    draw_text(274, 310, "TCP Bridge (avrdude)", kTextPrimary, 1);
+    draw_button({420, 302, 108, 24},
+                arduino_status_.external_transport ? "CLI LINK" : (arduino_status_.enabled ? "TCP: ON" : "TCP: OFF"),
+                arduino_status_.enabled);
+    fill_round_rect(538, 304, 132, 20, 4, 0x102234u);
+    stroke_rect(538, 304, 132, 20, 0x1E3A5Fu);
+    draw_text(548, 311, arduino_status_.external_transport ? "MODE: EXTERNAL" : "BIND: 127.0.0.1", 0x38BDF8u, 1);
+
+    draw_text(274, 344, "TCP Port (1..65535)", kTextPrimary, 1);
+    draw_button({420, 336, 24, 24}, "-", false);
+    fill_round_rect(448, 336, 88, 24, 4, 0x070B14u);
+    stroke_rect(448, 336, 88, 24, (focused_field_ == 2) ? 0x60A5FAu : 0x334155u);
+    std::string ap_txt = arduino_status_.external_transport ? "(CLI)" : (arduino_port_edit_ + ((focused_field_ == 2) ? "_" : ""));
+    draw_text(458, 345, ap_txt, arduino_status_.external_transport ? kTextMuted : 0xF8FAFCu, 1);
+    draw_button({540, 336, 24, 24}, "+", false);
+    draw_button({574, 336, 76, 24}, "APPLY", false);
+
+    if (arduino_status_.enabled && !arduino_status_.endpoint.empty()) {
+        std::string ae = (arduino_status_.external_transport ? "ACTIVE  " : "LISTENING  ") + arduino_status_.endpoint;
+        if (ae.size() > 92u) ae = ae.substr(0, 89u) + "...";
+        draw_text(274, 370, ae, 0x4ADE80u, 1);
+    } else if (!arduino_status_.error.empty()) {
+        std::string em = "ERROR: " + arduino_status_.error;
+        if (em.size() > 92u) em = em.substr(0, 89u) + "...";
+        draw_text(274, 370, em, 0xF87171u, 1);
+    } else {
+        draw_text(274, 370, "STOPPED  (avrdude -c arduino -p atmega328p -P net:127.0.0.1:4000)", kTextMuted, 1);
+    }
+
+    // Section 3: Emulation & Board
+    fill_round_rect(260, 404, 600, 166, 7, 0x0B1220u);
+    stroke_rect(260, 404, 600, 166, 0x2A3446u);
+    draw_text(274, 413, "EMULATION & BOARD", 0x9BE5BEu, 1);
+    const bool is_328 = mcu_ && mcu_->is_328pb();
+    const uint8_t noise = mcu_ ? mcu_->adc_noise_lsb() : 0u;
+    char nbuf[32];
+    snprintf(nbuf, sizeof(nbuf), "ADC NOISE: +/-%u LSB", static_cast<unsigned>(noise));
+    std::string bname = "BOARD: " + board_cfg_.name;
+    if (bname.size() > 40u) bname = bname.substr(0, 37u) + "...";
+
+    draw_button({272, 434, 278, 26}, is_328 ? "MCU: ATmega328PB (16 MHz)" : "MCU: ATmega32 (1 MHz)", is_328);
+    draw_button({570, 434, 278, 26}, use_jit_ ? "X86-64 JIT: ON" : "X86-64 JIT: OFF", use_jit_);
+    draw_button({272, 468, 278, 26}, turbo_mode_ ? "CLOCK: MAX (TURBO)" : "CLOCK: REAL-TIME", turbo_mode_);
+    draw_button({570, 468, 278, 26}, nbuf, noise > 0u);
+    draw_button({272, 502, 278, 26}, auto_reload_ ? "AUTO-RELOAD FIRMWARE: ON" : "AUTO-RELOAD FIRMWARE: OFF", auto_reload_);
+    draw_button({570, 502, 278, 26}, i2c_trace_ ? "I2C BUS TRACE: ON" : "I2C BUS TRACE: OFF", i2c_trace_);
+    draw_button({272, 536, 278, 26}, oled_rotate_180_ ? "OLED ROTATE: 180 DEG" : "OLED ROTATE: 0 DEG", oled_rotate_180_);
+    draw_button({570, 536, 278, 26}, bname.c_str(), active_preset_ != 0);
+
+    // Footer
+    draw_button({260, 580, 140, 28}, "SAVE DEFAULTS", false);
+    if (!settings_msg_.empty()) {
+        std::string sm = settings_msg_;
+        if (sm.size() > 50u) sm = sm.substr(0, 47u) + "...";
+        draw_text(412, 590, sm, settings_msg_err_ ? 0xF87171u : 0x4ADE80u, 1);
+    } else {
+        draw_text(412, 590, "Click a port field to type; Enter applies.", 0x64748Bu, 1);
+    }
+    draw_button({740, 580, 120, 28}, "CLOSE (Esc)", true);
 }
